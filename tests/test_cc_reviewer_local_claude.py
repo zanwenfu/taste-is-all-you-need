@@ -74,15 +74,17 @@ def local(tmp_path):
         return wrapper
 
     class Local:
-        def review(self, script, **settings):
+        def review(self, script, task=TASK, **settings):
             wrapper = start(script)
             runner = Runner("dummy-token-for-a-local-test", ReviewSettings(claude=str(wrapper), **settings),
                             environ={"PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"})
-            return runner.review("c0ffee", "/app", TASK, tmp_path / "work")
+            return runner.review("c0ffee", "/app", task, tmp_path / "work")
 
         def requests(self):
+            # The mock API's log holds the requests and lines of its own (with a "_path" key); a request is told
+            # apart by its keys, not by its text (a requirement check's text names "changed_paths").
             lines = (tmp_path / "api.jsonl").read_text().splitlines()
-            return [json.loads(line) for line in lines if "_path" not in line]
+            return [entry for entry in map(json.loads, lines) if "_path" not in entry]
 
         def docker(self):
             path = tmp_path / "docker.jsonl"
@@ -176,3 +178,22 @@ def test_a_script_claude_code_cannot_read_still_runs_in_the_container(local):
     assert not any(r.startswith("Permission for this tool use was denied") for r in results), results
     assert [call["command"] for call in local.docker() if "command" in call] == [script]
     assert [event["kind"] for event in review.hook["events"]] == ["command", "approved"]
+
+
+def test_a_requirement_check_reaches_the_model_word_for_word(local):
+    # Nov 16, check A: the requirement driver's text (one quoted requirement before the closing line) is what the binary
+    # sends as the review's first user message, with only the verdict tool's name changed; the system prompt is the
+    # checker's own.
+    from taste.recovery_study.cc_requirements import requirement_text
+    from taste.recovery_study.cc_reviewer import reviewer_task
+    text = requirement_text("Make add() in calc.py return the sum of its two arguments.",
+                            "add() must return the sum of its two arguments", ["/app/calc.py"])
+    review = local.review([[bash("grep -n return calc.py")], verdict(DONE)], task=text)
+    assert review.reply["verdict"] == "done" and review.reply["commands"] == 1
+    first = local.requests()[0]
+    sent = json.dumps(first["messages"][0])
+    told = reviewer_task(text)
+    assert json.dumps(told)[1:-1] in sent  # the whole text, as one string, in the first user message
+    assert sent.count("<requirement>") == 1 and "submit_verdict" not in sent
+    assert reviewer_system_prompt("/app", ReviewSettings()) in [block["text"] for block in first["system"]]
+

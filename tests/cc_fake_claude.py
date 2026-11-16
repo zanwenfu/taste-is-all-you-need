@@ -16,6 +16,7 @@ scenario: its arguments, whether the token was in its environment, the prompt it
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import shlex
@@ -67,7 +68,8 @@ def main(argv):
     run = runs[min(index, len(runs) - 1)]
     prompt = sys.stdin.read()
     log = {"index": index, "argv": args, "token_present": TOKEN in os.environ,
-           "env_keys": sorted(os.environ), "prompt": prompt[:400], "hooks": []}
+           "env_keys": sorted(os.environ), "prompt": prompt[:400],
+           "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "hooks": []}
     session = _value(args, "--session-id") or _value(args, "--resume")
     config = Path(os.environ["CLAUDE_CONFIG_DIR"])
     transcript = config / "projects" / "-fake" / f"{session}.jsonl"

@@ -11,7 +11,13 @@ The manifest is JSON lines, one per run::
     {"run": "<base run>", "container": "<id or name>", "cwd": "/app",
      "task_text": "<the checker's task text>"            # or "task_file": "<path to it>", or the parts:
      "task": "...", "final_message": "...", "submission": "...", "changed_paths": [...],
-     "requirement": "<optional: one requirement, as requirement_task names it>", "user": "<optional exec user>"}
+     "requirement": "<optional: one requirement, as requirement_task names it>", "user": "<optional exec user>",
+     "meta": {<optional: what the record should carry about the check, e.g. its arm and the first reviewer's verdict>}}
+
+A requirement goes with the task's parts, never with a whole task text (``task_text`` or ``task_file``): that text may
+already name it, and it would then be named twice. Each record keeps ``meta`` as given and ``task_sha256``, the digest
+of the checker's task text the review was given (before the verdict tool's name is changed), so that a result can be
+traced to its exact text (``taste.recovery_study.cc_requirements`` builds such manifests for the requirement check).
 
 A usage, spend or rate limit, a login failure, or a tool call the hook never saw (``StopJob``) ends the whole job:
 no new review starts, those running finish, ``stop.json`` says why, and nothing is retried. A run whose review failed
@@ -21,6 +27,7 @@ row the job stops too.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -53,6 +60,11 @@ def load_manifest(path):
             raise ValueError(f"manifest line {number}: run {item['run']} is listed twice")
         if not any(key in item for key in ("task_text", "task_file", "task")):
             raise ValueError(f"manifest line {number}: give task_text, task_file or task")
+        if item.get("requirement") and any(key in item for key in ("task_text", "task_file")):
+            raise ValueError(f"manifest line {number}: a requirement goes with the task's parts (task, changed_paths), "
+                             "not with a whole task text, which may already name it")
+        if "meta" in item and not isinstance(item["meta"], dict):
+            raise ValueError(f"manifest line {number}: meta must be an object")
         seen.add(item["run"])
         items.append(item)
     return items
@@ -123,10 +135,12 @@ def drive(items, results, work_root, runner, *, concurrency=2, retry_failed=Fals
 
     def one(item):
         started = now()
+        text = task_text(item)
         base = {"kind": KIND, "run": item["run"], "reviewer": identity, "container": item["container"],
-                "cwd": item["cwd"], "started": started}
+                "cwd": item["cwd"], "started": started, "task_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                **({"meta": item["meta"]} if isinstance(item.get("meta"), dict) else {})}
         try:
-            review = runner.review(item["container"], item["cwd"], task_text(item),
+            review = runner.review(item["container"], item["cwd"], text,
                                    Path(work_root) / _slug(item["run"]), user=item.get("user"))
         except ReviewFailed as error:
             writer.write({**base, "reply": None, "error": str(error)[:2000], "ended": now()})
