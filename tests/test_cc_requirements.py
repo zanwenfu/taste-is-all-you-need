@@ -267,3 +267,24 @@ def test_the_manifest_keeps_a_check_that_differs_only_in_volatile_files_and_tell
     assert [line["run"] for line in lines] == ["run-b:base"] and "run-a:base" in left
     with pytest.raises(ValueError):
         manifest(luna, rebuilt, tasks, paths_rule="loose")
+
+
+def test_git_objects_and_go_build_cache_are_set_aside_only_for_an_item_whose_tree_is_verified(tmp_path):
+    luna = ["/app/.git/index", "/app/.git/objects/3f", "/app/calc.py", "/root/.cache/go-build/ab/abcd-a", "/logs"]
+    rebuilt = ["/app/.git/index", "/app/.git/objects/9c", "/app/calc.py", "/root/.cache/go-build/ef/ef01-d", "/logs"]
+    assert paths_match(rebuilt, luna, same_tree=True) == "relaxed2"
+    assert paths_match(rebuilt, luna) is None   # not verified: still out
+    for planted in ("/app/calc2.py", "/app/.git/refs/heads/main", "/app/.git/HEAD", "/app/.git/logs/HEAD", "/root/.cache/pip/x"):
+        assert paths_match(rebuilt + [planted], luna, same_tree=True) is None, planted
+    path, tasks = luna_state(tmp_path)
+    found = luna_checks(path)
+    states = {"run-a:base": {"container": "c", "cwd": "/app", "checkpoint": "x",
+                             "changed_paths": ["/app/.git/index", "/app/.git/objects/9c", "/app/calc.py", "/logs"]}}
+    found["run-a:base"]["changed_paths"] = ["/app/.git/index", "/app/.git/objects/3f", "/app/calc.py", "/logs"]
+    texts = Path(found["run-a:base"]["task_file"])
+    texts.write_text(requirement_text(TASK, REQ, found["run-a:base"]["changed_paths"]))
+    lines, left = manifest(found, states, tasks, paths_rule="relaxed2", same_tree={"run-a:base"})
+    assert [line["run"] for line in lines] == ["run-a:base"] and lines[0]["meta"]["paths"] == "relaxed2"
+    assert cc_review_driver.task_text(lines[0]).encode() == texts.read_bytes()   # Luna's text, byte for byte
+    assert "run-a:base" in manifest(found, states, tasks, paths_rule="relaxed2", same_tree=set())[1]
+    assert "run-a:base" in manifest(found, states, tasks, paths_rule="relaxed", same_tree={"run-a:base"})[1]

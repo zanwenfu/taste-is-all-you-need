@@ -93,23 +93,37 @@ VOLATILE_ROOTS = ("/tmp", "/root/.config/go/telemetry", "/root/.npm/_logs")
 _DELETED = " (deleted)"
 
 
-def volatile(path, cwd="/app"):
-    """True for a changed path under one of VOLATILE_ROOTS and outside the repository's working tree ``cwd``."""
+# Two more (Nov 16, 10:56 pm, the main session's yes), only for an item whose repository working tree is verified to be the
+# same as Nov 15's rebuild of it (``same_tree``): Go's build cache, and git's object folders (a commit made in an episode
+# carries a time, so its objects' names change). Nothing else under .git (refs, HEAD, logs, index) is set aside.
+SAME_TREE_ROOTS = ("/root/.cache/go-build",)
+SAME_TREE_IN_REPO = (".git/objects",)
+
+
+def volatile(path, cwd="/app", same_tree=False):
+    """True for a changed path under one of VOLATILE_ROOTS and outside the repository's working tree ``cwd``; with
+    ``same_tree`` also under SAME_TREE_ROOTS (outside the repository) or the repository's own SAME_TREE_IN_REPO."""
     bare = path[:-len(_DELETED)] if path.endswith(_DELETED) else path
+    under = lambda root: bare == root or bare.startswith(root + "/")
     repo = cwd.rstrip("/") or "/"
-    if repo == "/" or bare == repo or bare.startswith(repo + "/"):
+    if repo == "/":
         return False
-    return any(bare == root or bare.startswith(root + "/") for root in VOLATILE_ROOTS)
+    if bare == repo or bare.startswith(repo + "/"):
+        return same_tree and any(under(f"{repo}/{inner}") for inner in SAME_TREE_IN_REPO)
+    return any(under(root) for root in VOLATILE_ROOTS) or (same_tree and any(under(root) for root in SAME_TREE_ROOTS))
 
 
-def paths_match(rebuilt, luna, cwd="/app"):
+def paths_match(rebuilt, luna, cwd="/app", same_tree=False):
     """How the rebuilt state's changed paths match those Luna's text lists: "strict" (the same list), "relaxed" (the
-    same once volatile paths are set aside on both sides, in order), or None (they differ)."""
+    same once volatile paths are set aside on both sides, in order), "relaxed2" (the same once, for an item whose
+    working tree is verified the same as Nov 15's, Go's build cache and git's objects are set aside too), or None."""
     rebuilt, luna = list(rebuilt or []), list(luna or [])
     if rebuilt == luna:
         return "strict"
     if [p for p in rebuilt if not volatile(p, cwd)] == [p for p in luna if not volatile(p, cwd)]:
         return "relaxed"
+    if same_tree and [p for p in rebuilt if not volatile(p, cwd, True)] == [p for p in luna if not volatile(p, cwd, True)]:
+        return "relaxed2"
     return None
 
 
@@ -118,15 +132,19 @@ def _differs(ours, theirs):
     return f"text differs from Luna's at byte {at} (ours {len(ours)} bytes, hers {len(theirs)})"
 
 
-def manifest(luna, rebuilt, tasks, *, require_luna_text=True, paths_rule="relaxed"):
+RULES = {"strict": ("strict",), "relaxed": ("strict", "relaxed"), "relaxed2": ("strict", "relaxed", "relaxed2")}
+
+
+def manifest(luna, rebuilt, tasks, *, require_luna_text=True, paths_rule="relaxed", same_tree=frozenset()):
     """The reviewer's manifest for Luna's checks (``luna_checks``, merged) on the rebuilt states in their containers.
 
     ``rebuilt``: {item: {"container", "cwd", "checkpoint", "changed_paths"}}; ``tasks``: {run: the base run's task}.
     Returns (lines, left out {item: why}). A line holds the parts the reviewer builds the text from, and ``meta``
     (the check's arm, Luna's verdict, the text's digest, how the changed paths matched) for its record.
-    ``paths_rule``: "relaxed" (``paths_match``) or "strict" (the same list only)."""
-    if paths_rule not in ("relaxed", "strict"):
-        raise ValueError("paths_rule must be relaxed or strict")
+    ``paths_rule``: "strict" (the same list only), "relaxed" or "relaxed2" (``paths_match``; relaxed2 only for the
+    items in ``same_tree``)."""
+    if paths_rule not in RULES:
+        raise ValueError("paths_rule must be strict, relaxed or relaxed2")
     lines, left = [], {}
     for item_id in sorted(luna):
         check = luna[item_id]
@@ -137,8 +155,9 @@ def manifest(luna, rebuilt, tasks, *, require_luna_text=True, paths_rule="relaxe
         if check["changed_paths"] is None:
             left[item_id] = "Luna's check names no changed paths"
             continue
-        matched = paths_match(state.get("changed_paths"), check["changed_paths"], state.get("cwd") or "/app")
-        if matched is None or (paths_rule == "strict" and matched != "strict"):
+        matched = paths_match(state.get("changed_paths"), check["changed_paths"], state.get("cwd") or "/app",
+                              same_tree=paths_rule == "relaxed2" and item_id in same_tree)
+        if matched not in RULES[paths_rule]:
             left[item_id] = "the rebuilt state's changed paths differ from those Luna's text lists"
             continue
         task = tasks.get(check["run"])
