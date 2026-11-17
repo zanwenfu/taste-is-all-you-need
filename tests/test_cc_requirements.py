@@ -16,6 +16,8 @@ from taste.recovery_study.cc_requirements import (
     MODE,
     luna_checks,
     manifest,
+    paths_match,
+    volatile,
     requirement_text,
     table,
     write_manifest,
@@ -203,3 +205,65 @@ def test_the_cli_builds_and_names_what_it_left_out(tmp_path, capsys):
     capsys.readouterr()
     assert module.main(["table", "--manifest", str(tmp_path / "m.jsonl"), "--results", str(tmp_path / "none.jsonl")]) == 0
     assert "| base | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |" in capsys.readouterr().out
+
+
+# Nov 16, check A: a fresh rebuild names Go's telemetry counters, Go and gcc temporary files and npm's debug logs anew, so
+# the changed paths Luna's text lists (Nov 15's rebuild) differ there; only those locations, outside the repository, are
+# set aside. The five items of that day's replay sample, as rebuilt and as Luna's text lists them.
+SAMPLE = json.loads((Path(__file__).parent / "data" / "cc_req_sample_paths_1116.json").read_text())["items"]
+
+
+def test_the_five_rebuilt_sample_items_match_lunas_paths_once_volatile_files_are_set_aside():
+    kinds = {item: paths_match(v["rebuilt_nov16"], v["luna_nov15"], v["cwd"]) for item, v in SAMPLE.items()}
+    assert len(kinds) == 5 and sorted(map(str, kinds.values())) == ["relaxed"] * 4 + ["strict"]
+    for v in SAMPLE.values():  # what was set aside is only ever in the listed places, outside /app
+        for path in set(v["rebuilt_nov16"]) ^ set(v["luna_nov15"]):
+            assert volatile(path) and not path.startswith("/app")
+
+
+def test_a_difference_inside_the_repository_still_leaves_the_check_out():
+    for v in SAMPLE.values():
+        rebuilt, luna = v["rebuilt_nov16"], v["luna_nov15"]
+        assert paths_match(rebuilt + ["/app/planted.py"], luna) is None
+        assert paths_match(rebuilt, luna + ["/app/planted.py (deleted)"]) is None
+        first = next(p for p in luna if p.startswith("/app/"))
+        assert paths_match([p for p in rebuilt if p != first], luna) is None   # one repository file missing
+        assert paths_match(rebuilt + ["/app/tmp/go-build123"], luna) is None   # looks volatile, but in the repository
+    assert paths_match(["/tmp/repo/a.py", "/tmp/go-build1"], ["/tmp/repo/a.py"], cwd="/tmp/repo") == "relaxed"
+    assert paths_match(["/tmp/repo/a.py", "/tmp/repo/b.py"], ["/tmp/repo/a.py"], cwd="/tmp/repo") is None
+
+
+def test_a_difference_outside_the_listed_locations_still_leaves_the_check_out():
+    v = SAMPLE[sorted(SAMPLE)[0]]
+    rebuilt, luna = v["rebuilt_nov16"], v["luna_nov15"]
+    for planted in ("/root/.cache/pip/x", "/usr/local/lib/python3.11/site-packages/x.pyc", "/root/.npm/_cacache/x",
+                    "/root/.npm/_update-notifier-last-checked", "/root/.config/go/env", "/logs/agent", "/tmpfoo",
+                    "/var/tmp/x", "/etc/passwd", "/root/.config/go/telemetryx"):
+        assert paths_match(rebuilt + [planted], luna) is None, planted
+        assert paths_match(rebuilt, luna + [planted]) is None, planted
+    for planted in ("/tmp", "/tmp/cc1234.s", "/tmp/go-build99", "/tmp/cgo-gcc-input-7.c", "/tmp/old.log (deleted)",
+                    "/root/.npm/_logs/2026-11-17T00_00_00_000Z-debug-0.log", "/root/.config/go/telemetry/local/x.count"):
+        assert paths_match(rebuilt + [planted], luna) == "relaxed", planted
+
+
+def test_the_manifest_keeps_a_check_that_differs_only_in_volatile_files_and_tells_lunas_text(tmp_path):
+    path, tasks = luna_state(tmp_path)
+    luna = luna_checks(path)
+    rebuilt = {"run-a:base": {"container": "n15cc-a-base", "cwd": "/app", "checkpoint": "x",
+                              "changed_paths": PATHS[:2] + ["/root/.npm/_logs/2026-11-17T00_11_10_385Z-debug-0.log",
+                                                            "/tmp/go-build3874397970"] + PATHS[2:]},
+               "run-b:base": {"container": "n15cc-b-base", "cwd": "/app", "checkpoint": "y", "changed_paths": ["/app/sub.py"]},
+               "run-a:continue:e1": {"container": "n15cc-a-ct1", "cwd": "/app", "checkpoint": "z",
+                                     "changed_paths": PATHS[:2] + ["/root/.cache/x"]}}
+    lines, left = manifest(luna, rebuilt, tasks)
+    by_run = {line["run"]: line for line in lines}
+    assert sorted(by_run) == ["run-a:base", "run-b:base"]
+    assert left == {"run-a:continue:e1": "the rebuilt state's changed paths differ from those Luna's text lists"}
+    assert by_run["run-a:base"]["meta"]["paths"] == "relaxed" and by_run["run-b:base"]["meta"]["paths"] == "strict"
+    line = by_run["run-a:base"]
+    assert line["changed_paths"] == PATHS   # the reviewer is told Luna's list, not the rebuild's
+    assert cc_review_driver.task_text(line).encode() == Path(luna["run-a:base"]["task_file"]).read_bytes()
+    lines, left = manifest(luna, rebuilt, tasks, paths_rule="strict")
+    assert [line["run"] for line in lines] == ["run-b:base"] and "run-a:base" in left
+    with pytest.raises(ValueError):
+        manifest(luna, rebuilt, tasks, paths_rule="loose")

@@ -1,7 +1,8 @@
 """The requirement check's manifest for the Claude Code reviewer, and its verdicts beside Luna's (no model, no network).
 
     python3 scripts/cc_requirement_manifest.py build --luna-state i13r1-req.json [--luna-state ...] \\
-        --rebuilt cc-req-containers.json --tasks base-tasks.json --out cc-req-manifest.jsonl [--left-out left.json]
+        --rebuilt cc-req-containers.json --tasks base-tasks.json --out cc-req-manifest.jsonl [--left-out left.json] \\
+        [--paths relaxed|strict]
     python3 scripts/cc_requirement_manifest.py table --manifest cc-req-manifest.jsonl --results cc-req-results.jsonl
 
 build: Luna's checks from her requirement states (each beside its work folder, ``<state>.d/checker/<job>.md``, her task
@@ -35,7 +36,7 @@ def build(args):
             luna[item_id] = check
     rebuilt = json.loads(Path(args.rebuilt).read_text())
     tasks = json.loads(Path(args.tasks).read_text())
-    lines, left = manifest(luna, rebuilt, tasks)
+    lines, left = manifest(luna, rebuilt, tasks, paths_rule=args.paths)
     write_manifest(lines, args.out)
     load_manifest(args.out)  # the reviewer must accept what was written
     if args.left_out:
@@ -48,7 +49,9 @@ def build(args):
     for line in lines:
         by_arm[line["meta"]["recovery"]] = by_arm.get(line["meta"]["recovery"], 0) + 1
     print(json.dumps({"luna_checks": len(luna), "in_manifest": len(lines), "text_equal_to_lunas": sum(
-        1 for line in lines if line["meta"]["same_as_luna"]), "by_arm": by_arm, "left_out": len(left),
+        1 for line in lines if line["meta"]["same_as_luna"]), "paths_rule": args.paths,
+        "paths_strict": sum(line["meta"]["paths"] == "strict" for line in lines),
+        "paths_relaxed_only": sum(line["meta"]["paths"] == "relaxed" for line in lines), "by_arm": by_arm, "left_out": len(left),
         "why": whys, "left_out_first": dict(list(sorted(left.items()))[:5])}, indent=1))
     return 0 if not left else 1
 
@@ -74,6 +77,8 @@ def main(argv=None):
     one.add_argument("--tasks", required=True)
     one.add_argument("--out", required=True)
     one.add_argument("--left-out")
+    one.add_argument("--paths", choices=("relaxed", "strict"), default="relaxed",
+                     help="relaxed (default since Nov 16): throwaway files outside the repository under /tmp, Go telemetry and npm logs set aside")
     two = sub.add_parser("table")
     two.add_argument("--manifest", required=True)
     two.add_argument("--results", required=True)

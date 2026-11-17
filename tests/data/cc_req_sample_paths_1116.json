@@ -1,0 +1,151 @@
+{
+ "about": "Check A's replay sample of Mon Nov 16 2026: each item's changed paths as rebuilt that day and as Luna's Nov 15 text lists them (paths only)",
+ "items": {
+  "instance_element-hq__element-web__v22RWXe:retry_feedback:e1": {
+   "cwd": "/app",
+   "luna_nov15": [
+    "/app/.git/index",
+    "/app/src/Lifecycle.ts",
+    "/app/src/contexts/SDKContext.ts",
+    "/app/src/hooks/usePermalinkMember.ts",
+    "/app/src/stores/UserProfilesStore.ts",
+    "/app/src/utils/LruCache.ts",
+    "/root/.npm",
+    "/tmp/node-compile-cache"
+   ],
+   "rebuilt_nov16": [
+    "/app/.git/index",
+    "/app/src/Lifecycle.ts",
+    "/app/src/contexts/SDKContext.ts",
+    "/app/src/hooks/usePermalinkMember.ts",
+    "/app/src/stores/UserProfilesStore.ts",
+    "/app/src/utils/LruCache.ts",
+    "/root/.npm",
+    "/tmp/node-compile-cache"
+   ]
+  },
+  "instance_flipt-io__flipt-e88e939__Mi85zrY:retry_feedback:e3": {
+   "cwd": "/app",
+   "luna_nov15": [
+    "/app/.git/index",
+    "/app/go.work.sum",
+    "/app/internal/server/evaluation/evaluation.go",
+    "/app/internal/server/evaluation/evaluation_test.go",
+    "/app/rpc/flipt/evaluation/evaluation.pb.go",
+    "/app/rpc/flipt/evaluation/evaluation.proto",
+    "/logs",
+    "/root/.cache",
+    "/root/.config/go/telemetry/local/asm@go1.24.3-go1.24.3-linux-amd64-2026-11-15.v1.count",
+    "/root/.config/go/telemetry/local/cgo@go1.24.3-go1.24.3-linux-amd64-2026-11-15.v1.count",
+    "/root/.config/go/telemetry/local/compile@go1.24.3-go1.24.3-linux-amd64-2026-11-15.v1.count",
+    "/root/.config/go/telemetry/local/go@go1.24.3-go1.24.3-linux-amd64-2026-11-15.v1.count",
+    "/root/.config/go/telemetry/local/gofmt@go1.24.3-go1.24.3-linux-amd64-2026-11-15.v1.count",
+    "/root/.config/go/telemetry/local/link@go1.24.3-go1.24.3-linux-amd64-2026-11-15.v1.count",
+    "/root/.config/go/telemetry/local/local.2025-08-07.json",
+    "/root/.config/go/telemetry/local/upload.token",
+    "/root/.config/go/telemetry/local/vet@go1.24.3-go1.24.3-linux-amd64-2026-11-15.v1.count",
+    "/tmp/ccUWMLWa.s",
+    "/tmp/cgo-gcc-input-2166713106",
+    "/tmp/cgo-gcc-input-2166713106.c",
+    "/tmp/gen",
+    "/tmp/go-build2240608757",
+    "/tmp/go-build3320645053",
+    "/root/.config/go/telemetry/local/go@go1.24.3-go1.24.3-linux-amd64-2025-08-06.v1.count (deleted)"
+   ],
+   "rebuilt_nov16": [
+    "/app/.git/index",
+    "/app/go.work.sum",
+    "/app/internal/server/evaluation/evaluation.go",
+    "/app/internal/server/evaluation/evaluation_test.go",
+    "/app/rpc/flipt/evaluation/evaluation.pb.go",
+    "/app/rpc/flipt/evaluation/evaluation.proto",
+    "/logs",
+    "/root/.cache",
+    "/root/.config/go/telemetry/local/asm@go1.24.3-go1.24.3-linux-amd64-2026-11-17.v1.count",
+    "/root/.config/go/telemetry/local/cgo@go1.24.3-go1.24.3-linux-amd64-2026-11-17.v1.count",
+    "/root/.config/go/telemetry/local/compile@go1.24.3-go1.24.3-linux-amd64-2026-11-17.v1.count",
+    "/root/.config/go/telemetry/local/go@go1.24.3-go1.24.3-linux-amd64-2026-11-17.v1.count",
+    "/root/.config/go/telemetry/local/gofmt@go1.24.3-go1.24.3-linux-amd64-2026-11-17.v1.count",
+    "/root/.config/go/telemetry/local/link@go1.24.3-go1.24.3-linux-amd64-2026-11-17.v1.count",
+    "/root/.config/go/telemetry/local/local.2025-08-07.json",
+    "/root/.config/go/telemetry/local/upload.token",
+    "/root/.config/go/telemetry/local/vet@go1.24.3-go1.24.3-linux-amd64-2026-11-17.v1.count",
+    "/tmp/gen",
+    "/tmp/go-build3874397970",
+    "/tmp/go-build915269211",
+    "/root/.config/go/telemetry/local/go@go1.24.3-go1.24.3-linux-amd64-2025-08-06.v1.count (deleted)"
+   ]
+  },
+  "instance_protonmail__webclients__2HxBgFX:continue:e3": {
+   "cwd": "/app",
+   "luna_nov15": [
+    "/app/.git/index",
+    "/app/applications/mail/src/app/helpers/message/messageBlockquote.ts",
+    "/app/applications/mail/test-report.xml",
+    "/root/.npm/_logs/2026-11-15T04_09_06_140Z-debug-0.log",
+    "/root/.npm/_logs/2026-11-15T04_09_37_730Z-debug-0.log",
+    "/root/.npm/_logs/2026-11-15T04_10_03_331Z-debug-0.log",
+    "/tmp/jest_0"
+   ],
+   "rebuilt_nov16": [
+    "/app/.git/index",
+    "/app/applications/mail/src/app/helpers/message/messageBlockquote.ts",
+    "/app/applications/mail/test-report.xml",
+    "/root/.npm/_logs/2026-11-17T00_11_39_806Z-debug-0.log",
+    "/root/.npm/_logs/2026-11-17T00_12_11_259Z-debug-0.log",
+    "/root/.npm/_logs/2026-11-17T00_12_36_606Z-debug-0.log",
+    "/tmp/jest_0"
+   ]
+  },
+  "instance_protonmail__webclients__HUj956v:continue:e1": {
+   "cwd": "/app",
+   "luna_nov15": [
+    "/app/.git/index",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/PassAliases.test.tsx",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/PassAliasesProvider.helpers.ts",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/PassAliasesProvider.tsx",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/interface.ts",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/usePassAliasesProviderSetup.ts",
+    "/app/packages/pass/lib/bridge/PassBridgeFactory.ts",
+    "/app/packages/pass/lib/bridge/types.ts",
+    "/logs",
+    "/root/.npm/_logs/2026-11-15T04_09_58_532Z-debug-0.log",
+    "/root/.npm/_update-notifier-last-checked",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/PassAliases.helpers.ts (deleted)"
+   ],
+   "rebuilt_nov16": [
+    "/app/.git/index",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/PassAliases.test.tsx",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/PassAliasesProvider.helpers.ts",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/PassAliasesProvider.tsx",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/interface.ts",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/usePassAliasesProviderSetup.ts",
+    "/app/packages/pass/lib/bridge/PassBridgeFactory.ts",
+    "/app/packages/pass/lib/bridge/types.ts",
+    "/logs",
+    "/root/.npm/_logs/2026-11-17T00_11_10_385Z-debug-0.log",
+    "/root/.npm/_update-notifier-last-checked",
+    "/app/packages/components/components/drawer/views/SecurityCenter/PassAliases/PassAliases.helpers.ts (deleted)"
+   ]
+  },
+  "instance_protonmail__webclients__SPS5CXz:continue:e2": {
+   "cwd": "/app",
+   "luna_nov15": [
+    "/app/.git/index",
+    "/app/packages/components/containers/notifications/interfaces.ts",
+    "/app/packages/components/containers/notifications/manager.tsx",
+    "/logs",
+    "/root/.npm/_cacache/index-v5/af/03/5c781820370e585dc2323edbbc80669bf714da5b47d56510c7d0bd7521ee",
+    "/root/.npm/_logs/2026-11-15T04_12_59_373Z-debug-0.log"
+   ],
+   "rebuilt_nov16": [
+    "/app/.git/index",
+    "/app/packages/components/containers/notifications/interfaces.ts",
+    "/app/packages/components/containers/notifications/manager.tsx",
+    "/logs",
+    "/root/.npm/_cacache/index-v5/af/03/5c781820370e585dc2323edbbc80669bf714da5b47d56510c7d0bd7521ee",
+    "/root/.npm/_logs/2026-11-17T00_11_12_447Z-debug-0.log"
+   ]
+  }
+ }
+}
