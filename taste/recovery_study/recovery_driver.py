@@ -45,6 +45,20 @@ the test in its repository and finds nothing):
   saying the tests are hidden (added only at grading, so they may be missing or
   different in the agent's copy): the framing alone. Decided by the hidden tests.
 
+A new conversation on the rejected work's own files, to tell what keeping the session adds from what keeping the
+code adds:
+
+- ``restart_kept``: round one is a new agent conversation (``branch_replay=off``: no step of the rejected run is
+  replayed to it) in a container where the rejected state's files are restored from the save ``continue`` restores.
+  The agent is told the task, then ``retry_feedback``'s note and one sentence saying the repository still holds that
+  attempt's changes. Later rounds go on in that new conversation, as ``retry_feedback``'s do. Its budget, per-attempt
+  caps (``continue``'s prefix allowance included) and command limit come from the functions ``continue``'s do, and
+  its reviewer is told the original task only, as ``continue``'s is. Its states come only from saves: the record of a
+  trial that began on restored files does not hold the commands that made them, so replaying it would run its
+  commands on the task's own files and could pass as faithful on the wrong ones. With no whole save to restore, its
+  episodes end ``kept_state_missing`` (round one) or ``check_failed`` (a later round's check); it needs ``save_final``
+  and ``mode`` and ``prior_checkpoints`` restore.
+
 AgentRewind's method (Zhuang et al., arXiv 2608.14380; ``taste.agents.agentrewind``) as one more way to go on:
 
 - ``agentrewind``: ``continue``, told the reviewer's feedback and one sentence more, that it may go back to an
@@ -153,7 +167,7 @@ from taste.recovery_study.driver import COMMON, PARTIAL_CHECKPOINT, Driver, own_
 RECOVERIES = ("retry", "retry_feedback", "rewind", "continue", "continue_bare",
               "retry_bare", "rewind_bare", "retry_tests", "rewind_tests", "continue_tests",
               "continue_tests_code", "continue_tests_full", "continue_both", "continue_tests_hidden", "agentrewind",
-              "agentrewind_tests", "continue_wide", "continue_assigned")
+              "agentrewind_tests", "continue_wide", "continue_assigned", "restart_kept")
 # The rewind arm and its twin, which the first commit of each of its episodes forks; and the same pair decided by
 # the hidden tests, told Phase 1b's code message where the reviewer's feedback was.
 AGENTREWIND, NORESTORE = "agentrewind", "agentrewind_norestore"
@@ -161,17 +175,21 @@ AGENTREWIND_TESTS, NORESTORE_TESTS = "agentrewind_tests", "agentrewind_tests_nor
 TWINS = {AGENTREWIND: NORESTORE, AGENTREWIND_TESTS: NORESTORE_TESTS}
 REWIND_ARMS = frozenset((*TWINS, *TWINS.values()))
 REWINDS = ("rewind", "rewind_bare", "rewind_tests")
+# A new conversation on the rejected state's restored files; it is never rebuilt from a record (SAVES_ONLY).
+KEPT = "restart_kept"
+SAVES_ONLY = frozenset({KEPT})
 SOURCES = ("oracle", "reader", "rules")
 SLUG = {"retry": "rt", "retry_feedback": "rf", "continue": "ct", "continue_bare": "cb",
         "retry_bare": "rb", "retry_tests": "rx", "continue_tests": "cx",
         "continue_tests_code": "cc", "continue_tests_full": "cf", "continue_both": "cr", "continue_tests_hidden": "ch",
-        "continue_wide": "cw", "continue_assigned": "ca", AGENTREWIND: "ar", NORESTORE: "an", AGENTREWIND_TESTS: "ax", NORESTORE_TESTS: "nx"}
+        "continue_wide": "cw", "continue_assigned": "ca", KEPT: "rk", AGENTREWIND: "ar", NORESTORE: "an", AGENTREWIND_TESTS: "ax", NORESTORE_TESTS: "nx"}
 # What each recovery tells the agent: the checker's feedback, its bare rejection, the failed tests, or both.
 MESSAGE = {"retry": "reviewer", "retry_feedback": "reviewer", "rewind": "reviewer", "continue": "reviewer",
            "retry_bare": "bare", "rewind_bare": "bare", "continue_bare": "bare",
            "retry_tests": "tests", "rewind_tests": "tests", "continue_tests": "tests",
            "continue_tests_code": "tests", "continue_tests_full": "tests", "continue_both": "both",
-           "continue_tests_hidden": "tests", "continue_wide": "reviewer", "continue_assigned": "assigned", AGENTREWIND: "reviewer", NORESTORE: "reviewer",
+           "continue_tests_hidden": "tests", "continue_wide": "reviewer", "continue_assigned": "assigned", KEPT: "reviewer",
+           AGENTREWIND: "reviewer", NORESTORE: "reviewer",
            AGENTREWIND_TESTS: "tests", NORESTORE_TESTS: "tests"}
 # The form of a tests message: the excerpt, or with the failing tests' code, or the wide excerpt.
 TESTS_FORM = {"continue_tests_code": "code", "continue_tests_full": "full", AGENTREWIND_TESTS: "code",
@@ -181,11 +199,14 @@ REWIND_SENTENCE = ("You may also return to an earlier point of this run with bac
                    "or repair the current state.")
 # continue_wide: the reasons, then one sentence saying they may not be everything. Nothing about tests or rules.
 WIDE_SENTENCE = "The reviewer may have missed other problems. Check the whole task before you submit again."
+# restart_kept: start over's note, then one sentence saying where the files stand. Nothing about the old conversation.
+KEPT_SENTENCE = "The repository still holds that attempt's changes."
 NOTES = {"retry_feedback": "A previous attempt was rejected by a reviewer: {feedback}",
          "rewind": "Note: an attempt that continued from here was rejected by a reviewer: {feedback}",
          "continue": "Submission rejected by a reviewer: {feedback}",
          "continue_both": "Submission rejected by a reviewer: {feedback}",
          "continue_wide": "Submission rejected by a reviewer: {feedback}\n\n" + WIDE_SENTENCE,
+         KEPT: "A previous attempt was rejected by a reviewer: {feedback}\n\n" + KEPT_SENTENCE,
          # The sentence is the study's: AgentRewind's after-rejection prompt is not public.
          AGENTREWIND: "Submission rejected by a reviewer: {feedback}\n\n" + REWIND_SENTENCE}
 BARE_NOTES = {"retry_bare": "A previous attempt was rejected by a reviewer.",
@@ -211,7 +232,11 @@ PRIOR_CHECKPOINT = ("the checkpoint was saved by an earlier study, on a host tha
 # A check whose hosted agent never started in this many jobs running gives up before check_attempts runs out: the
 # same fault, retried, cost about 50 minutes an attempt (study S grid, Nov 2).
 NOT_STARTED_CHECKS = 2
-ENDS = ("done", "budget", "no_submission", "agent_failed", "check_failed", "rewind_unfaithful", "first_only")
+ENDS = ("done", "budget", "no_submission", "agent_failed", "check_failed", "rewind_unfaithful", "first_only",
+        "kept_state_missing")
+# Why a restart_kept episode ended before its first round.
+KEPT_MISSING = ("restart_kept restores the rejected state's own save, and this host has no whole save of it (missing, "
+                "partial, or an earlier study's not kept here); it is never rebuilt from the record")
 # SWE-bench Multilingual's languages: the last of a task's tags names one (scripts/prepare_multilingual.py).
 TAGGED_LANGUAGES = ("c", "cpp", "go", "java", "javascript", "php", "ruby", "rust")
 # SWE-Bench Pro V2's eleven repositories by language; its tasks are named instance_<owner>__<repo>-<commit>-...
@@ -402,6 +427,11 @@ class RecoveryDriver(Driver):
             raise ValueError("first_only names arms that are unknown or the rewind-tools arms: " + ", ".join(wrong))
         if "continue_assigned" in settings["recoveries"] and ("continue_assigned" not in settings["first_only"] or settings["first_only_checked"]):
             raise ValueError("continue_assigned must be first_only and unchecked: its reasons fit the base run's submission alone")
+        kept = sorted(set(settings["recoveries"]) & SAVES_ONLY)
+        if kept and not (settings["save_final"] is True and settings["mode"] == "restore"
+                         and settings["prior_checkpoints"] == "restore"):
+            raise ValueError(", ".join(kept) + " restores saved states only, never a rebuild: it needs save_final true, "
+                             "mode restore and prior_checkpoints restore")
         env = settings["checker_env"]
         if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
             raise ValueError("checker_env must map names to values (text)")
@@ -585,7 +615,7 @@ class RecoveryDriver(Driver):
                 for step in sorted(set(run["sources"].values())):
                     arms.append((f"{recovery}@{step}", recovery, step))
             else:
-                where = recovery.startswith("continue") or recovery in TWINS
+                where = recovery.startswith("continue") or recovery in TWINS or recovery in SAVES_ONLY
                 arms.append((recovery, recovery, run["steps"] if where else 0))
         return arms
 
@@ -614,6 +644,10 @@ class RecoveryDriver(Driver):
             if room <= 0:
                 for episode in waiting:
                     episode["end"] = "agent_failed"
+            elif arm["recovery"] in SAVES_ONLY and self._kept_state(run) is None:
+                # Never a rebuild in its place: the episode ends, named, and nothing runs.
+                for episode in waiting:
+                    episode.update(end="kept_state_missing", why=KEPT_MISSING)
             else:
                 job = jobs.job_name(values["prefix"], run["key"], _slug(name), f"f{len(arm['first']) + 1}")
                 self._emit_first(run_id, run, name, arm, job, min(len(waiting), room))
@@ -633,6 +667,20 @@ class RecoveryDriver(Driver):
         if checkpoint and values["prior_checkpoints"] == "rebuild" and not checkpoint.startswith(values["prefix"] + "-"):
             return None
         return checkpoint
+
+    def _kept_state(self, run):
+        """restart_kept's round one: the save of the rejected state that ``continue`` restores, or None when this host
+        has no whole one (missing, partial: "", or an earlier study's under prior_checkpoints rebuild)."""
+        return self._saved((self.final_state(run["check"]) or (None, None))[0]) or None
+
+    def _original_task(self, run):
+        """The task as the rejected run's agent was given it: its replay script's, which ``continue``'s agent replays and
+        its reviewer is told. None when the script cannot be read."""
+        try:
+            task = json.loads(Path(self.script(run["base"]["token"])[0]).read_text(encoding="utf-8")).get("task")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return task if isinstance(task, str) and task.strip() else None
 
     # Saved final states ------------------------------------------------------
 
@@ -752,6 +800,21 @@ class RecoveryDriver(Driver):
         if state is None and values["mode"] == "restore" and (own := self._own_final(source)) is not None:
             check["own"] = list(own)
             state = own
+        if source.get("saves_only"):
+            # restart_kept: the checked state only from the trial's own save (its record began on restored files, so a
+            # replay would run its commands on the task's own files), and the reviewer told the original task only,
+            # as continue's is: never the earlier rejection the agent was told after it.
+            if state is None or not self._saved(state[0]):
+                return False
+            suffix = (source["settings"] or {}).get(jobs.SETTING["suffix"])
+            try:
+                told = Path(suffix).read_text(encoding="utf-8") if suffix else None
+            except OSError:
+                told = None
+            task = source.get("task")
+            if not task or not told or view["task"] != task.rstrip("\n") + "\n\n" + told:
+                return False
+            view = {**view, "task": task}
         if values["mode"] == "restore" and state is None \
                 and len(self.counted(check["checkpoints"])) < values["check_attempts"]:
             name = jobs.job_name(values["prefix"], run["key"], *label, f"s{len(check['checkpoints']) + 1}")
@@ -836,6 +899,12 @@ class RecoveryDriver(Driver):
                     episode["end"] = "agent_failed"
                     episode["rounds"].pop()
                     return
+                if arm["recovery"] in SAVES_ONLY and not self._saved(
+                        (self.final_state(episode["rounds"][-2]["check"]) or (None, None))[0]):
+                    # The round would go on from the last trial's state, which has no save: never rebuilt.
+                    episode.update(end="check_failed", why=KEPT_MISSING)
+                    episode["rounds"].pop()
+                    return
                 self._emit_round(run_id, run, name, arm, index, episode)
                 return
             agent = self.trial(current["agent"])
@@ -874,6 +943,8 @@ class RecoveryDriver(Driver):
             if check["verdict"] is None:
                 source = {"token": agent["token"], "steps": agent["steps"], "settings": agent["settings"],
                           **own_final(agent)}
+                if arm["recovery"] in SAVES_ONLY:
+                    source.update(saves_only=True, task=self._original_task(run))
                 found = self._check(run_id, run, check, source, (_slug(name), f"e{index + 1}r{len(episode['rounds'])}"),
                                     arm=name, episode=index)
                 if found is False:
@@ -1005,6 +1076,16 @@ class RecoveryDriver(Driver):
             # A task's text cannot hold NUL (a grader's log can), so the task shows each as \x00; a branch note
             # delivers it as it is.
             settings.update(jobs.task_suffix(self._note(job, note(recovery, told).replace("\x00", "\\x00"))))
+        elif recovery in SAVES_ONLY:
+            # A new conversation on the rejected state's files, restored from continue's save and never rebuilt
+            # (_advance_arm ends the episodes when there is none); start over's note and one sentence after the task.
+            script, export = self.script(run["base"]["token"])
+            prepare = [export]
+            found = checkpoint = self._kept_state(run)
+            if checkpoint is None:
+                raise RuntimeError(f"{run_id}: {recovery} has no saved state to restore, and it is never rebuilt")
+            settings.update(jobs.task_suffix(self._note(job, note(recovery, told).replace("\x00", "\\x00"))))
+            settings.update(jobs.branch(script, step, mode="restore", checkpoint=checkpoint, live=True, replay=False))
         elif recovery != "retry":
             script, export = self.script(run["base"]["token"])
             prepare = [export]
@@ -1083,6 +1164,8 @@ class RecoveryDriver(Driver):
             else:
                 found = (self.final_state(previous["check"]) or (None, None))[0]
                 checkpoint = self._saved(found)
+                if recovery in SAVES_ONLY and not checkpoint:
+                    raise RuntimeError(f"{run_id}: {recovery} goes on only from a saved state, and this one has none")
                 submission = self.trial(previous["check"]["verdict"])["checker"]
                 if message == "both":
                     text = note("continue_both", submission, self._hidden_verdict(run, graded, agent["solved"]))

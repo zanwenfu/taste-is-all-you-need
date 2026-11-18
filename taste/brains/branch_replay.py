@@ -728,6 +728,11 @@ def check_branch(script, step, *, mode, override="", note="", replay=True):
     if mode == "rebuild" and any(run.executed is None and not tool_run(run) for run in commands):
         raise ValueError("this script lacks the exact commands the container ran (the trial's terminal "
                          "ledger), which a rebuild runs again")
+    if mode == "rebuild" and script.source.get("restored_start"):
+        # Its run began on files restored for a new conversation, which none of its commands made: running them again
+        # on the task's own files would bring back another state, maybe faithfully to the record.
+        raise ValueError("this run began on files restored from a save (source.restored_start): its states can be "
+                         "restored from saves, never rebuilt from this script")
     if override and not replay:
         raise ValueError("an override changes what the replayed agent sees: it needs the replay")
     if override:

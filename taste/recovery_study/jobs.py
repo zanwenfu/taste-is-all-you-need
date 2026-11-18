@@ -37,14 +37,17 @@ from pathlib import Path
 #   "reject": the note instead of the output, with a non-zero exit) and the
 #   note's file; a file whose text follows the task text; and a file whose
 #   text replaces it, for a trial whose agent is not the recorded one (the
-#   checker, run on the files the prefix brought back).
+#   checker, run on the files the prefix brought back); and whether the
+#   recorded agent's context is replayed ("on", the default when the agent is
+#   the recorded one) or only the files come back and the agent starts a new
+#   conversation with its own task text ("off").
 #   Taste's equal caps (taste/benchmarks/harbor_settings.py, harbor_agent.py):
 #   the dollars a trial may spend and the agent time it is given.
 SETTING = {
     "script": "branch", "step": "branch_step", "mode": "branch_mode",
     "checkpoint": "branch_checkpoint", "live": "branch_live",
     "override": "branch_override", "note": "branch_note", "suffix": "task_suffix",
-    "task_text": "task_text", "rewind": "branch_rewind",
+    "task_text": "task_text", "rewind": "branch_rewind", "replay": "branch_replay",
     "spend_cap": "spend_cap_usd", "deadline": "agent_timeout_sec",
 }
 MODES = ("rebuild", "restore")
@@ -54,9 +57,11 @@ CAPS = frozenset({SETTING["spend_cap"], SETTING["deadline"]})
 # save is named by its job, and whether it reads its final change is the job's
 # to say); they are never copied from the trial it branches from or repeats. A
 # task suffix is copied: a branch of a trial that had one must give the agent
-# the same task text.
+# the same task text. Whether the context is replayed is a branch's own: a
+# later round of an agent that began a new conversation on kept files
+# (replay off) replays that new conversation.
 OWN = frozenset({SETTING[name] for name in ("script", "step", "mode", "checkpoint", "live", "override",
-                                            "note", "task_text", "rewind")}
+                                            "note", "task_text", "rewind", "replay")}
                 | {"worker_python", "final_checkpoint", "final_change_chars"})
 # A's exporter: writes a finished trial's replay script (its ordered model
 # calls and commands) from the trial's settled record.
@@ -122,9 +127,16 @@ def inherited(settings, *, drop=()):
     return {name: raw for name, raw in (settings or {}).items() if name not in dropped}
 
 
-def branch(script, step, *, mode="rebuild", checkpoint=None, live=True, override=None, note=None, rewind=None):
+def branch(script, step, *, mode="rebuild", checkpoint=None, live=True, override=None, note=None, rewind=None,
+           replay=None):
     """Bring back the state at ``step`` of the trial ``script`` was exported from; ``rewind``, the rewind arm's
-    notes file (``taste.agents.agentrewind``), gives its agent the two tools."""
+    notes file (``taste.agents.agentrewind``), gives its agent the two tools. ``replay`` False brings back the
+    files alone: the agent starts a new conversation with the trial's own task text (None: the harness decides,
+    replaying the context of the agent the record is of)."""
+    if replay not in (None, True, False):
+        raise ValueError("replay is True, False or None (the harness's own choice)")
+    if replay is False and (override is not None or rewind is not None):
+        raise ValueError("an override or the rewind tools change what the replayed agent sees: they need the replay")
     if mode not in MODES:
         raise ValueError("branch mode must be rebuild or restore")
     if mode == "restore" and not checkpoint:
@@ -146,6 +158,8 @@ def branch(script, step, *, mode="rebuild", checkpoint=None, live=True, override
         values[SETTING["note"]] = str(note)
     if rewind is not None:
         values[SETTING["rewind"]] = str(rewind)
+    if replay is not None:
+        values[SETTING["replay"]] = "on" if replay else "off"
     return values
 
 

@@ -23,7 +23,11 @@ restore a checkpoint but not rebuild.
 A branch trial's own record is exported as its steps were seen: the setup and
 steps 1..k from the script it branched, with step k's output as changed there
 (without the commands a rejection kept the agent from), then the steps it took
-live. A branch that was unfaithful is refused.
+live. A branch that was unfaithful is refused. A branch with the replay off
+(its agent began a new conversation on files restored from a save) holds only
+the steps it took, and ``source.restored_start`` says so, as it does for any
+later branch that replays it: such a script can be restored from its trial's
+save, never rebuilt, since its commands did not make the files it began on.
 """
 
 from __future__ import annotations
@@ -217,6 +221,10 @@ def export_script(journal, *, ledger=None, parent=None, trial=None):
                   "script_sha256": branch["script_sha256"], "step": branch["step"],
                   "override": branch.get("override", ""), "trial": parent_script.source.get("trial"),
                   "run_id": parent_script.source.get("run_id")}}
+    if branch is not None and (branch.get("replay", True) is False or parent_script.source.get("restored_start")):
+        # The run began on files restored for a new conversation (its own branch had the replay off, or the run it
+        # replays did): no command in this script made them, so a rebuild from it is refused (check_branch).
+        source["restored_start"] = True
     script = ReplayScript.from_dict({"schema": SCRIPT_SCHEMA, "source": source, "task": task, "setup": setup,
                                      "steps": steps[:kept], "exit": ended})
     return script.to_dict()

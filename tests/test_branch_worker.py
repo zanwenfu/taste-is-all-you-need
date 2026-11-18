@@ -369,6 +369,61 @@ def test_with_the_replay_off_another_agent_starts_fresh_on_the_last_steps_files(
     assert account["rebuild"]["commands"] == 3 and account["context"] == "unchecked"
 
 
+KEPT_TASK = ("Make the parser tests pass.\n\nA previous attempt was rejected by a reviewer: tabs are still dropped.\n\n"
+             "The repository still holds that attempt's changes.")
+
+
+def test_with_the_replay_off_the_recorded_agent_starts_a_new_conversation_on_restored_files(
+        base, other, sdk_transport, tmp_path):
+    """restart_kept's round one: the rejected run's last files restored, the same agent started fresh on them with its
+    own task (the task, then the note); nothing of the rejected run's conversation is replayed and nothing runs first.
+    Its round two replays that new conversation, and its record can be restored but never rebuilt."""
+    run = branch(other, sdk_transport, tmp_path, base.script, 3, mode="restore", replay=False, task=KEPT_TASK,
+                 replies={1: [bash("make test", "c1")], 2: [bash(f"echo {SENTINEL}", "c2")]})
+    assert run.code == WorkerExitCode.COMPLETED and run.calls == 2
+    # No command before its first call (the files were restored before the run): the two live commands alone.
+    assert len(run.commands) == 2
+    first = run.requests[0]["input"]
+    assert len(first) == 2 and first[1]["content"].startswith("Please solve this issue: " + KEPT_TASK)
+    seen = json.dumps(first)
+    for recorded in ("Let me run the tests.", "FAILED test_parse", "sed -i", "c3"):
+        assert recorded not in seen, recorded
+    account = run.trace["extra"]["branch"]
+    assert account["replay"] is False and account["replayed_steps"] == 0 and account["mode"] == "restore"
+    # Its record holds only the new conversation, flagged so that it is never rebuilt from the task's own files.
+    kept = export_script(run.journal, ledger=run.ledger, parent=run.path, trial="kept-1")
+    assert len(kept["steps"]) == 2 and not any(step["replayed"] for step in kept["steps"])
+    assert kept["task"] == KEPT_TASK and kept["source"]["restored_start"] is True
+    script = branch_replay.ReplayScript.from_dict(kept)
+    with pytest.raises(ValueError, match="never rebuilt"):
+        branch_replay.check_branch(script, 2, mode="rebuild", override="reject", note=REJECTION)
+    branch_replay.check_branch(script, 2, mode="restore", override="reject", note=REJECTION)
+    # Round two (its own save restored): the new conversation replayed, rejected at its submission.
+    third = open_worker(tmp_path / "kept2")
+    try:
+        second = branch(third, sdk_transport, tmp_path, kept, 2, mode="restore", override="reject", note=REJECTION,
+                        task=KEPT_TASK, where="kept2", replies={1: [bash(f"echo {SENTINEL}", "c3")]})
+    finally:
+        third.store.close()
+    assert second.code == WorkerExitCode.COMPLETED and second.calls == 1
+    assert second.trace["extra"]["branch"]["faithful"] and second.trace["extra"]["branch"]["replayed_steps"] == 2
+    context = json.dumps(second.requests[0]["input"])
+    assert "The repository still holds" in context and REJECTION in context and "Let me run the tests." not in context
+    # Round two replayed a run that began on restored files: its own record is flagged the same, never rebuilt.
+    again = export_script(second.journal, ledger=second.ledger, parent=second.path, trial="kept-2")
+    assert again["source"]["restored_start"] is True and len(again["steps"]) == 3
+    with pytest.raises(ValueError, match="never rebuilt"):
+        branch_replay.check_branch(branch_replay.ReplayScript.from_dict(again), 3, mode="rebuild")
+    # A branch that replays an ordinary record is not flagged.
+    fourth = open_worker(tmp_path / "plain")
+    try:
+        plain = branch(fourth, sdk_transport, tmp_path, base.script, 3, override="reject", note=REJECTION,
+                       where="plain", replies={1: [bash(f"echo {SENTINEL}", "c7")]})
+    finally:
+        fourth.store.close()
+    assert "restored_start" not in export_script(plain.journal, ledger=plain.ledger, parent=plain.path, trial="p")["source"]
+
+
 def test_append_shows_the_note_after_step_ks_output(base, other, sdk_transport, tmp_path):
     note = "Note: an attempt that continued from here was rejected by a reviewer: tabs are dropped."
     run = branch(other, sdk_transport, tmp_path, base.script, 1, override="append", note=note,
