@@ -152,8 +152,9 @@ class ResponsesSession:
             raise ResponsesConflict("session binding differs from the Azure route")
         self.binding = binding
         # The adapter that wrote this route's receipts: Azure's Responses one,
-        # Bedrock's Converse one, or Anthropic's Messages one.
-        self._provider = {"bedrock": "bedrock", "anthropic": "anthropic_api"}.get(azure.route, "openai")
+        # Bedrock's Converse one, Anthropic's Messages one, or Claude Code's.
+        self._provider = {"bedrock": "bedrock", "anthropic": "anthropic_api",
+                          "claude_code": "claude_code"}.get(azure.route, "openai")
         self.directory = Path(directory).absolute()
         self._pid = os.getpid()
         self._thread = threading.get_ident()

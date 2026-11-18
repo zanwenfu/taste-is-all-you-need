@@ -39,6 +39,7 @@ from taste.providers.azure_openai import (
     AZURE_PLANNER_MODEL,
     AZURE_WORKER_MODEL,
     BEDROCK_PROFILES,
+    CLAUDE_CODE_MODELS,
     route_of,
 )
 
@@ -335,7 +336,8 @@ class TrialSettings:
         binding = TerminalBinding(owner_token, container_id, deadline_unix, self.max_commands)
         # On Azure a deployment is named after its model; on Bedrock it is the
         # model's one admitted inference profile; on Anthropic its API model id.
-        names = {"bedrock": BEDROCK_PROFILES, "anthropic": ANTHROPIC_MODELS}.get(route_of(endpoint))
+        names = {"bedrock": BEDROCK_PROFILES, "anthropic": ANTHROPIC_MODELS,
+                 "claude_code": CLAUDE_CODE_MODELS}.get(route_of(endpoint))
         default = {coordinator: names.get(planner, coordinator),
                    worker_name: names.get(worker, worker_name)} if names else {}
         planner_deployment = ("fixed-plan" if self.services == "none"
@@ -427,7 +429,10 @@ def task_instruction(settings, instruction):
 def model_route(environment, model=None):
     """(endpoint, key) of the model route the host names for ``model``: Anthropic's, Azure's or Bedrock's.
 
-    Anthropic: TASTE_ANTHROPIC_URL and ANTHROPIC_API_KEY, used only for a
+    Claude Code: TASTE_CLAUDE_CODE_URL and CLAUDE_CODE_OAUTH_TOKEN (a Claude
+    subscription's token), used only for a model the Claude Code route admits
+    and only when TASTE_CLAUDE_CODE_URL is set; it comes before the Anthropic
+    route. Anthropic: TASTE_ANTHROPIC_URL and ANTHROPIC_API_KEY, used only for a
     model the Anthropic route admits and only when TASTE_ANTHROPIC_URL is set
     (a key alone changes nothing), so a study can run Claude there and its
     GPT-6 reviewer on Bedrock. Otherwise the one other route: Azure:
@@ -437,6 +442,11 @@ def model_route(environment, model=None):
     refused rather than choosing for it. The values are checked where the
     route is admitted; the key is never echoed.
     """
+    claude_code = environment.get("TASTE_CLAUDE_CODE_URL", ""), environment.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+    if model in CLAUDE_CODE_MODELS and claude_code[0]:
+        if not claude_code[1]:
+            raise RuntimeError("TASTE_CLAUDE_CODE_URL is set but CLAUDE_CODE_OAUTH_TOKEN is not")
+        return claude_code[0].rstrip("/") + "/", claude_code[1]
     anthropic = environment.get("TASTE_ANTHROPIC_URL", ""), environment.get("ANTHROPIC_API_KEY", "")
     if model in ANTHROPIC_MODELS and anthropic[0]:
         if not anthropic[1]:

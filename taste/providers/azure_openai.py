@@ -24,6 +24,15 @@ Sonnet 5.5 is admitted: its first-party list price is the table's (checked
 2026-11-01 on platform.claude.com: $2 / $10 / $0.10 cache hit / $2.50 5-minute
 cache write per million), while Haiku 5.5's first-party price rises for prompts
 over 100,000 tokens, a tier the table does not hold.
+
+**The Claude Code route.** Claude can also be reached through Claude Code
+(``claude -p``) on a Claude subscription: the endpoint is
+``https://claude-code.invalid/<version>/`` (a name that resolves nowhere: it
+says which pinned Claude Code binary carries the calls), the key is the
+subscription's token, and only Claude Sonnet 5.5 is admitted, under its API
+model id. Same admission, journal, budget fence and settlement, with usage
+priced by the table as on the Anthropic route; the adapter is
+``taste.providers._claude_code``.
 """
 
 from __future__ import annotations
@@ -57,6 +66,8 @@ BEDROCK_PROFILES = {
 BEDROCK_MODELS = frozenset(BEDROCK_PROFILES)
 # The models the Anthropic route admits, under their Messages API model ids.
 ANTHROPIC_MODELS = {"claude-sonnet-5-5": "claude-sonnet-5-5"}
+# The models the Claude Code route admits, under the model ids Claude Code is given.
+CLAUDE_CODE_MODELS = {"claude-sonnet-5-5": "claude-sonnet-5-5"}
 # Every model some explicit route can serve. Which route serves it is checked
 # where the route is configured.
 ROUTED_MODELS = AZURE_MODELS | BEDROCK_MODELS
@@ -65,6 +76,9 @@ _BEDROCK_HOST = re.compile(r"bedrock-runtime\.[a-z]{2}(?:-[a-z]+)+-[0-9]\.amazon
 
 
 _ANTHROPIC_HOST = "api.anthropic.com"
+# The Claude Code route's endpoint names the pinned Claude Code version that carries its calls.
+_CLAUDE_CODE_HOST = "claude-code.invalid"
+_CLAUDE_CODE_PATH = re.compile(r"/([0-9]+\.[0-9]+\.[0-9]+)/?")
 # An organization-level Anthropic key must name the workspace each request is billed to; the route names it in its
 # endpoint (https://api.anthropic.com/workspaces/<id>/), which every reply's provenance records.
 _ANTHROPIC_WORKSPACE_PATH = re.compile(r"/workspaces/(wrkspc_[A-Za-z0-9]{8,64})/?")
@@ -76,7 +90,18 @@ def route_of(endpoint: str) -> str:
     host = urlsplit(str(endpoint)).netloc or ""
     if _BEDROCK_HOST.fullmatch(host):
         return "bedrock"
+    if host == _CLAUDE_CODE_HOST:
+        return "claude_code"
     return "anthropic" if host == _ANTHROPIC_HOST else "azure_openai"
+
+
+def claude_code_version(endpoint: str) -> str:
+    """The Claude Code version a Claude Code route's endpoint names."""
+    parts = urlsplit(str(endpoint))
+    match = _CLAUDE_CODE_PATH.fullmatch(parts.path) if parts.netloc == _CLAUDE_CODE_HOST else None
+    if match is None:
+        raise ProtocolFailure("a Claude Code route is https://claude-code.invalid/<version>/")
+    return match.group(1)
 
 
 @dataclass(frozen=True)
@@ -111,12 +136,15 @@ class AzureOpenAIConfig:
         # resource's v1 API, or Bedrock's runtime in one region.
         bedrock = route_of(self.base_url) == "bedrock"
         anthropic = route_of(self.base_url) == "anthropic"
+        claude_code = route_of(self.base_url) == "claude_code"
         if (
             parts.scheme != "https" or parts.query or parts.fragment
-            or not (bedrock or anthropic or re.fullmatch(
+            or not (bedrock or anthropic or claude_code or re.fullmatch(
                 r"[a-z0-9][a-z0-9-]*\.(?:openai\.azure\.com|services\.ai\.azure\.com)", parts.netloc))
             or (parts.path not in ({"", "/"} if bedrock or anthropic else {"/openai/v1", "/openai/v1/"})
-                and not (anthropic and _ANTHROPIC_WORKSPACE_PATH.fullmatch(parts.path)))
+                and not (anthropic and _ANTHROPIC_WORKSPACE_PATH.fullmatch(parts.path))
+                and not (claude_code and _CLAUDE_CODE_PATH.fullmatch(parts.path)))
+            or (claude_code and not _CLAUDE_CODE_PATH.fullmatch(parts.path))
             or self.base_url != self.base_url.strip()
         ):
             raise ProtocolFailure("Azure requires a resource HTTPS /openai/v1 endpoint, "
@@ -132,7 +160,9 @@ class AzureOpenAIConfig:
                 raise ProtocolFailure("Bedrock serves a model only through its verified global profile")
             if anthropic and ANTHROPIC_MODELS.get(binding.model) != binding.deployment:
                 raise ProtocolFailure("Anthropic serves an admitted model only under its API model id")
-            if not bedrock and not anthropic and binding.model not in AZURE_MODELS:
+            if claude_code and CLAUDE_CODE_MODELS.get(binding.model) != binding.deployment:
+                raise ProtocolFailure("Claude Code serves an admitted model only under its API model id")
+            if not bedrock and not anthropic and not claude_code and binding.model not in AZURE_MODELS:
                 raise ProtocolFailure("model is not served by an Azure deployment")
         object.__setattr__(self, "base_url", self.base_url.rstrip("/") + "/")
 
@@ -146,7 +176,7 @@ class AzureOpenAIConfig:
 
     @property
     def route(self) -> str:
-        """``azure_openai``, ``bedrock`` or ``anthropic``: which adapter this route is called through."""
+        """``azure_openai``, ``bedrock``, ``anthropic`` or ``claude_code``: which adapter this route is called through."""
         return route_of(self.base_url)
 
     @classmethod

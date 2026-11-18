@@ -346,10 +346,11 @@ class LLM:
             # Responses adapter, Bedrock's by the Converse one, Anthropic's by
             # the Messages one, whichever family made the model it admits.
             route = self._azure_openai.route
-            allowed = {"bedrock": ("openai", "bedrock"), "anthropic": ("bedrock", "anthropic")}.get(route, ("openai",))
+            allowed = {"bedrock": ("openai", "bedrock"), "anthropic": ("bedrock", "anthropic"),
+                       "claude_code": ("bedrock", "anthropic")}.get(route, ("openai",))
             if name not in allowed:
                 raise ProtocolFailure("Azure-only calls cannot use another provider")
-            name = {"bedrock": "bedrock", "anthropic": "anthropic_api"}.get(route, name)
+            name = {"bedrock": "bedrock", "anthropic": "anthropic_api", "claude_code": "claude_code"}.get(route, name)
         if name not in self._providers:
             if self._azure_openai is not None and name == "bedrock":
                 from taste.providers._bedrock import BedrockProvider
@@ -359,6 +360,10 @@ class LLM:
                 from taste.providers._anthropic_route import AnthropicRouteProvider
 
                 self._providers[name] = AnthropicRouteProvider(route=self._azure_openai)
+            elif self._azure_openai is not None and name == "claude_code":
+                from taste.providers._claude_code import ClaudeCodeProvider
+
+                self._providers[name] = ClaudeCodeProvider(route=self._azure_openai)
             elif self._azure_openai is not None:
                 from taste.providers._openai import OpenAIProvider
 
