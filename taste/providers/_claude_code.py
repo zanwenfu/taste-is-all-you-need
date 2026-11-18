@@ -266,6 +266,9 @@ class _Process:
 
     def __init__(self, argv, env, cwd, stdin_text, sock_path):
         self.events: queue.Queue = queue.Queue()
+        # Tool calls that came in before the reply's last stream event was read (the two travel on different
+        # channels, so either can be first): kept, in order, for the next answer.
+        self.held: list = []
         self.reader = StreamReader()
         self.sock_path = sock_path
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -322,6 +325,9 @@ class _Process:
         return self.proc.poll() is None
 
     def kill(self):
+        for event in self.held:
+            event[1].close()
+        self.held = []
         if self.proc.poll() is None:
             try:
                 os.killpg(self.proc.pid, signal.SIGTERM)
@@ -431,9 +437,9 @@ class ClaudeCodeProvider:
         if bound:
             deadline = time.monotonic() + min(bound)
 
-        how = self._continue(key, turns)
+        how = self._continue(key, turns, deadline)
         if how is None:
-            how = self._start(key, system, tool, turns, binding.deployment, request)
+            how = self._start(key, system, tool, turns, binding.deployment, deadline)
         payload = self._wait_reply(deadline, how)
         if payload.get("model") != binding.deployment:
             self.close()
@@ -525,7 +531,7 @@ class ClaudeCodeProvider:
             calls = []  # a reply cut short authorizes no call (as the Anthropic route reads it)
         return {"role": "assistant", "content": content}, calls
 
-    def _continue(self, key, turns):
+    def _continue(self, key, turns, deadline):
         """Answer the running process if the request only adds to its conversation; else None."""
         if self._key != key or self._asked is None or self._reply is None:
             return None
@@ -538,7 +544,7 @@ class ClaudeCodeProvider:
             if others or [block["tool_use_id"] for block in results] != [call["id"] for call in self._pending]:
                 return None
             for call, block in zip(self._pending, results):
-                self._answer(call, result_text(block))
+                self._answer(call, result_text(block), deadline)
             return "continued"
         if self._ended and not results and others and all(block.get("type") == "text" for block in others):
             # The last reply called nothing, so its turn ended: the same session goes on with the user's message.
@@ -551,7 +557,7 @@ class ClaudeCodeProvider:
     def _answer(self, call, text, deadline=None):
         """Answer the tool server's call for ``call`` (the next in order) with the agent's observation."""
         while True:
-            event = self._process.next(deadline)
+            event = self._process.held.pop(0) if self._process.held else self._process.next(deadline)
             if event[0] == "call":
                 _, conn, asked = event
                 if asked.get("arguments") != call.get("input"):
@@ -564,7 +570,7 @@ class ClaudeCodeProvider:
                 return
             self._fail(event)
 
-    def _start(self, key, system, tool, turns, deployment, request):
+    def _start(self, key, system, tool, turns, deployment, deadline):
         """A fresh process for a conversation the running one did not make."""
         self.close()
         self._pending, self._reply, self._asked, self._ended = [], None, None, False
@@ -598,7 +604,8 @@ class ClaudeCodeProvider:
             path.write_text("".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines))
             self._launch(key, resume=True, prompt=None)
             call = dict(waiting[0], input=waiting[0].get("input") or {})
-            self._answer(call, result_text(results[0]), deadline=time.monotonic() + START_SECONDS)
+            started = time.monotonic() + START_SECONDS
+            self._answer(call, result_text(results[0]), started if deadline is None else min(deadline, started))
             return "resumed_waiting_call"
         if results or not others or any(block.get("type") != "text" for block in others):
             raise ProtocolFailure("after a reply with no call, the request's last message is text")
@@ -660,8 +667,8 @@ class ClaudeCodeProvider:
                     raise ClaudeCodeError("protocol", "a reply in the stream is not the model's", transient=True)
                 return payload
             if event[0] == "call":
-                event[1].close()
-                raise ClaudeCodeError("protocol", "a tool call came before its reply", transient=True)
+                self._process.held.append(event)
+                continue
             self._fail(event)
 
     def _fail(self, event):
