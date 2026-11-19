@@ -140,6 +140,13 @@ def child_environment(token: str, *, home: Path, max_tokens: int, environ=None) 
         # No nudge to report progress to a user ("The user hasn't heard from you in a while..."), which Claude Code
         # otherwise adds after a quiet stretch (found in the paid sample, Nov 19; off: tested with its thresholds forced).
         "CLAUDE_CODE_SILENT_TURN_REMINDER": "0",
+        # Two more notes the service can switch on for this model (a tokens-left count, the elapsed time): off.
+        "CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off",
+        # No @-mention in a message read as a file or folder of the host (a task's "@etc/hosts" was, in a test), and
+        # none of Claude Code's per-turn additions (with mentions off it still added "The user @-mentioned ..."):
+        # its environment note stays (tested), and the check below refuses anything else that reaches the model.
+        "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1", "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
+        "CLAUDE_CODE_MODEL_CAPABILITIES": "-elapsed_time_reminder,-total_tokens_reminder,-timed_silent_turn_reminder",
         # A call waits for the agent's command; an observation is never cut by Claude Code.
         "MCP_TOOL_TIMEOUT": "3600000", "MCP_TIMEOUT": "60000", "MAX_MCP_OUTPUT_TOKENS": "1000000",
     })
@@ -191,19 +198,39 @@ def _named(turns: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
     return out
 
 
-_UNICODE_ESCAPE = re.compile(r"\\u[0-9a-fA-F]{4}(?:\\u[0-9a-fA-F]{4})?")
+_BS = chr(92)
+# Claude Code's own repair of escapes a model wrote as text in a tool call (2.1.327: its tengu_repair_double_escaped_unicode;
+# ported rule for rule and matched to the binary on 18 cases by the independent review, Nov 19): a surrogate pair first;
+# an escape after an odd number of backslashes, a lone surrogate and a control character (0-31, 127-159) left as they
+# are; a string that holds a Windows-style path left whole; __proto__ keys dropped; keys never decoded.
+_ESCAPED = re.compile(_BS * 2 + "u([dD][89aAbB][0-9a-fA-F]{2})" + _BS * 2 + "u([dD][c-fC-F][0-9a-fA-F]{2})|"
+                      + _BS * 2 + "u([0-9a-fA-F]{4})")
+_WINDOWS_PATH = re.compile(r"""(?:^|[^A-Za-z])[A-Za-z]:[\\/]|(?:^|[\s"'=])\\\\[^\s\\/]+[\\/](?!\\)""")
 
 
 def unescaped_as_claude_code(value):
-    """A tool call's arguments as Claude Code passes them on: a ``\\uXXXX`` written as text in a string (a JavaScript
-    escape in a command, say) is turned into its character (measured, 2.1.327; nothing else differs)."""
+    """A tool call's arguments as Claude Code passes them on (see _ESCAPED above)."""
     if isinstance(value, str):
-        return _UNICODE_ESCAPE.sub(lambda m: m.group(0).encode("ascii").decode("unicode_escape")
-                                   .encode("utf-16", "surrogatepass").decode("utf-16"), value)
-    if isinstance(value, dict):
-        return {key: unescaped_as_claude_code(inner) for key, inner in value.items()}
+        if _BS + "u" not in value or not _ESCAPED.search(value) or _WINDOWS_PATH.search(value):
+            return value
+
+        def one(match):
+            start = before = match.start()
+            while before > 0 and value[before - 1] == _BS:
+                before -= 1
+            if (start - before) & 1:
+                return match.group(0)
+            if match.group(1) is not None:
+                return chr(int(match.group(1), 16)) + chr(int(match.group(2), 16))
+            code = int(match.group(3), 16)
+            if 0xD800 <= code <= 0xDFFF or code <= 31 or 127 <= code <= 159:
+                return match.group(0)
+            return chr(code)
+        return _ESCAPED.sub(one, value).encode("utf-16", "surrogatepass").decode("utf-16")
     if isinstance(value, list):
         return [unescaped_as_claude_code(inner) for inner in value]
+    if isinstance(value, dict):
+        return {key: unescaped_as_claude_code(inner) for key, inner in value.items() if key != "__proto__"}
     return value
 
 
@@ -653,8 +680,15 @@ class ClaudeCodeProvider:
                 break
             time.sleep(0.02)
         problem = None
-        sent = sorted({(line.get("attachment") or {}).get("type") for line in lines[self._first_line:]
-                       if line.get("type") == "attachment" and line.get("rendered")} - SENT_ADDITIONS)
+        sent = set()
+        for line in lines[self._first_line:]:
+            if line.get("type") == "attachment" and (line.get("rendered") or line.get("renderedRole")):
+                kind = (line.get("attachment") or {}).get("type")
+                if kind not in SENT_ADDITIONS or (line.get("attachment") or {}).get("changed"):
+                    sent.add(f"{kind} (changed)" if kind == "date" else str(kind))  # a date-change note too
+            elif line.get("type") == "user" and line.get("isMeta") and not self._continue_line(line):
+                sent.add("meta user line")
+        sent = sorted(sent)
         if sent:
             self._forget()
             raise ClaudeCodeError("shape", f"Claude Code sent additions beyond its environment note: {sent}",
@@ -678,6 +712,10 @@ class ClaudeCodeProvider:
                 wrong.append("effort")
             if any((entry.get("value") or {}).get("ttl") not in (None, "5m") for entry in line.get("cacheControl") or ()):
                 wrong.append("cache life")
+            if request.sampling.effort and (params.get("thinking") or {}).get("display") not in (None, "updates", "omitted"):
+                wrong.append("thinking display")
+            if params.get("context_management") not in (None, {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}):
+                wrong.append("context management")
             shape = shapes.get(line.get("shapeHash"))
             if not isinstance(shape, dict):
                 wrong.append("no shape")
@@ -767,9 +805,9 @@ class ClaudeCodeProvider:
             return None
         at, after_continue = found
         self._launch(key, resume=True, prompt=extra["text"], at=at)
-        # Right after a waiting call's answer (keep going's rejection), Claude Code's "Continue" line and its
-        # environment note close the earlier request; resumed with a message, the note moves after the message and the
-        # line gains a newline, so that cache misses once (measured by the review of 18ac562): labelled apart.
+        # Where Claude Code's environment note (or its "Continue" line after keep going's rejection) closed the earlier
+        # request, the note moves after the message (and the line gains a newline), so that cache misses once
+        # (measured by the reviews of 18ac562 and 11e0a3e): labelled apart, priced as it comes.
         return "rewound_after_continue" if after_continue else "rewound_with_message"
 
     def _rewind_point(self, prev):
@@ -788,7 +826,8 @@ class ClaudeCodeProvider:
         after_continue = False
         while node is not None and (node.get("type") not in ("user", "assistant") or self._continue_line(node)):
             # Claude Code's own lines are passed over: notes, and its "Continue" after a waiting call's answer.
-            after_continue = after_continue or self._continue_line(node)
+            after_continue = (after_continue or self._continue_line(node)
+                              or (node.get("attachment") or {}).get("type") == "environment")
             node = by_uuid.get(node.get("parentUuid"))
         if node is None or node.get("type") != "user":
             return None
@@ -817,7 +856,11 @@ class ClaudeCodeProvider:
             if event[0] == "call":
                 _, conn, asked = event
                 if asked.get("arguments") != call.get("input"):
-                    if asked.get("arguments") != unescaped_as_claude_code(call.get("input")):
+                    try:
+                        decoded = unescaped_as_claude_code(call.get("input"))
+                    except Exception:  # noqa: BLE001 - an input Claude Code's repair cannot be matched to
+                        decoded = None
+                    if asked.get("arguments") != decoded:
                         self._forget()
                         conn.close()
                         raise ClaudeCodeError("protocol", "the tool server's call is not the reply's call",

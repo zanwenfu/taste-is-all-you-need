@@ -441,6 +441,7 @@ def test_the_shape_audit_catches_a_tool_offered_behind_tool_search(stand_in, mon
     def without(*args, **kwargs):
         env = original(*args, **kwargs)
         env.pop("ENABLE_TOOL_SEARCH")
+        env.pop("CLAUDE_CODE_DISABLE_ATTACHMENTS")  # the second layer too, so that the check itself is tested
         return env
     monkeypatch.setattr(module, "child_environment", without)
     provider = stand_in.provider([[tool_use("ls")]])
@@ -753,6 +754,7 @@ def test_claude_codes_progress_nudge_is_off_and_any_other_addition_is_refused(st
     def without_switch(*a, **k):
         env = {**original(*a, **k), **forced}
         env.pop("CLAUDE_CODE_SILENT_TURN_REMINDER")
+        env.pop("CLAUDE_CODE_DISABLE_ATTACHMENTS")  # the second layer too, so that the check itself is tested
         return env
     monkeypatch.setattr(module, "child_environment", without_switch)
     broken = stand_in.provider([[tool_use(f"echo {i}")] for i in range(6)], delay=1.2)
@@ -767,7 +769,7 @@ def test_claude_codes_progress_nudge_is_off_and_any_other_addition_is_refused(st
 
 
 @local
-@pytest.mark.parametrize("command", ["echo \" \u00b7 \" # a middle dot", "printf \"caf\u00e9 \U0001F600\"", "printf \"tab\\there\"", "echo \"\\u00b7\" # a JS escape written as text", "echo \"a\\\\nb\"", "printf \"\\ud83d\\ude00 \\u00e9\" # escapes written as text"])
+@pytest.mark.parametrize("command", ["echo \" \u00b7 \" # a middle dot", "printf \"caf\u00e9 \U0001F600\"", "printf \"tab\\there\"", "echo \"\\u00b7\" # a JS escape written as text", "echo \"a\\\\nb\"", "printf \"\\ud83d\\ude00 \\u00e9\" # escapes written as text", "printf \"\\u00e9\\ud83d\\ude00\" # an escape then a pair", "printf \"\\ud83d x \\u00e9\" # a lone surrogate", "printf \"\\u001b[31m \\u00e9\" # a control escape", "printf \"\\\\u00b7 \\u00e9\" # an escaped backslash", "echo \"\\u00e9\" > C:/x # a Windows path"])
 def test_a_command_with_non_ascii_reaches_the_agent_and_the_tool_server_alike(stand_in, command):
     """Re-run, Nov 19: a command holding a middle dot reached the tool server unlike the reply's call (protocol stop)."""
     provider = stand_in.provider([[tool_use(command)], [tool_use("pwd")]])
@@ -776,7 +778,8 @@ def test_a_command_with_non_ascii_reaches_the_agent_and_the_tool_server_alike(st
     second = ask(provider, agent_messages(reply_items(first) + [observation(first.tool_calls[0].id, "out")]))
     assert second.tool_calls[0].arguments == {"command": "pwd"}
     # Claude Code decodes a \uXXXX written as text in its own copy only; counted, never a stop.
-    written_escape = __import__("re").search(r"\\u[0-9a-fA-F]{4}", command) is not None
+    from taste.providers._claude_code import unescaped_as_claude_code
+    written_escape = unescaped_as_claude_code(command) != command  # what Claude Code's repair changes
     assert second.provenance["cc_inputs_reformatted"] == ("1" if written_escape else "0")
 
 
@@ -785,3 +788,32 @@ def test_claude_codes_decoding_is_matched_exactly():
     from taste.providers._claude_code import unescaped_as_claude_code
     assert unescaped_as_claude_code({"command": 'echo "\\u00b7 \\ud83d\\ude00 \\n"'}) == {"command": 'echo "· \U0001F600 \\n"'}
     assert unescaped_as_claude_code({"command": "plain \\t"}) == {"command": "plain \\t"}
+
+
+
+@local
+def test_a_call_that_differs_in_any_other_way_still_stops(stand_in):
+    """Broken on purpose: the tool server's call is not the reply's call (beyond Claude Code's own repair)."""
+    provider = stand_in.provider([[tool_use("ls")], [tool_use("pwd")]])
+    first = ask(provider, agent_messages([]))
+    provider._pending[0]["input"] = {"command": "ls -la"}  # as if the reply had said another command
+    with pytest.raises(ClaudeCodeError) as caught:
+        ask(provider, agent_messages(reply_items(first) + [observation(first.tool_calls[0].id, "out")]))
+    assert caught.value.kind == "protocol" and provider._process is None
+
+
+
+@local
+def test_an_at_mention_in_the_task_reads_nothing_and_adds_nothing(stand_in):
+    """Review of 11e0a3e, F5: a task's "@etc/hosts" was read from the host and attached; with the route's switches the
+    message reaches the model exactly as written, and nothing is added."""
+    provider = stand_in.provider([[tool_use("ls")]])
+    task = "Please see @etc/hosts and the folder @tmp, the decorator @property and @types/node; mail a@b.com."
+    reply = provider.complete(CompletionRequest(model=MODEL, system=[], messages=[{"role": "system", "content": SYSTEM},
+                                                                                 {"role": "user", "content": task}],
+                                                tools=[BASH], max_tokens=16384, sampling=SamplingConfig(effort="low"),
+                                                role="worker"))
+    assert reply.provenance["cc_checked"] == "yes"
+    (request,) = stand_in.requests()
+    assert merged(plain(request)) == [{"role": "user", "content": [{"type": "text", "text": task}]}]
+    assert "localhost" not in json.dumps(request) and "@-mentioned" not in json.dumps(request)
