@@ -526,6 +526,8 @@ class ClaudeCodeProvider:
             "cc_session": self._session or "", "cc_start": how, "cc_starts": str(len(self.starts)),
             "cc_api_retries": str(retries), "cc_dropped_streams": str(reader.dropped),
             "cc_requests": str(requests), "cc_unseen_requests": str(max(0, requests - self._replies)),
+            # The cache-write tokens this reply wrote at the 1-hour life (must be 0: the table prices 5 minutes).
+            "cc_cache_1h": str(((payload.get("usage") or {}).get("cache_creation") or {}).get("ephemeral_1h_input_tokens", 0)),
             "cc_limit_status": str(limits.get("status", "")),
             "cc_five_hour": str((windows.get("five_hour") or {}).get("utilization", "")),
             "cc_seven_day": str((windows.get("seven_day") or {}).get("utilization", "")),

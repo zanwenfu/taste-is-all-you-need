@@ -331,6 +331,7 @@ def test_restart_runs_the_agents_loop_through_one_process(stand_in):
     requests = stand_in.requests()
     assert len(requests) == 2 and len(stand_in.all()) == 2  # one model call a step, nothing else
     assert second.provenance["cc_requests"] == "2" and second.provenance["cc_unseen_requests"] == "0"
+    assert second.provenance["cc_cache_1h"] == "0" and second.provenance["cc_checked"] == "yes"
     assert all("1h" not in json.dumps(r.get("system")) + json.dumps(r["messages"]) for r in requests)  # 5-minute cache
     one = requests[0]
     assert [b["text"] for b in one["system"]][1:] == ["You are a Claude agent, built on Anthropic's Claude Agent SDK.", SYSTEM]
