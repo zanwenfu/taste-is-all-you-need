@@ -484,7 +484,7 @@ def test_a_reply_without_a_call_after_a_step_resumes_with_the_agents_message_aft
     second = ask(provider, agent_messages(history))
     assert not second.tool_calls
     third = ask(provider, agent_messages(history + [{"role": "user", "content": FORMAT_ERROR}]))
-    assert third.tool_calls[0].arguments == {"command": "pwd"} and third.provenance["cc_start"] == "resumed_with_message"
+    assert third.tool_calls[0].arguments == {"command": "pwd"} and third.provenance["cc_start"] == "rewound_with_message"
     turns = merged(plain(stand_in.requests()[-1]))
     assert len(turns) == 3 and turns[1]["content"][-1]["name"] == PREFIX + "bash", json.dumps(turns)[:1500]
     assert [b["type"] for b in turns[2]["content"]] == ["tool_result", "text"]
@@ -502,9 +502,11 @@ def test_a_reply_without_a_call_after_the_rejection_resumes_the_same_way(stand_i
     first = ask(provider, agent_messages(history))
     assert not first.tool_calls and first.provenance["cc_start"] == "resumed_waiting_call"
     second = ask(provider, agent_messages(history + [{"role": "user", "content": FORMAT_ERROR}]))
-    assert second.tool_calls and second.provenance["cc_start"] == "resumed_with_message"
+    assert second.tool_calls and second.provenance["cc_start"] == "rewound_with_message"
     last = merged(plain(stand_in.requests()[-1]))[-1]["content"]
-    assert [b["type"] for b in last] == ["tool_result", "text"] and last[1]["text"] == FORMAT_ERROR, json.dumps(last)[:800]
+    # The live session is rewound: its "Continue" line after the rejection (already seen by the model) stays.
+    assert [b["type"] for b in last] == ["tool_result", "text", "text"], json.dumps(last)[:800]
+    assert last[1]["text"].strip() == "Continue from where you left off." and last[2]["text"] == FORMAT_ERROR
 
 
 @local
@@ -674,3 +676,39 @@ def test_homes_go_to_the_persistent_folder_when_the_machine_has_one(tmp_path, mo
     assert made.parent == persistent and (made.stat().st_mode & 0o777) == 0o700
     monkeypatch.setenv("TASTE_CLAUDE_CODE_HOME", str(tmp_path / "chosen"))
     assert module._short_dir().parent == tmp_path / "chosen"
+
+
+
+def _without_cache_marks(messages):
+    out = []
+    for message in messages:
+        content = message["content"]
+        if isinstance(content, list):
+            content = [{k: v for k, v in block.items() if k != "cache_control"} for block in content]
+        out.append({**message, "content": content})
+    return out
+
+
+@local
+def test_a_dropped_reply_rewinds_claude_codes_own_session_so_the_cached_prefix_holds(stand_in):
+    """Paid sample, Nov 19: a restart written from the agent's history missed the cache (no thinking); rewinding the
+    live session keeps every earlier request byte for byte, thinking included, and drops only the call-less reply."""
+    provider = stand_in.provider([[{"type": "thinking", "thinking": "plan"}, tool_use("ls")],
+                                  [{"type": "thinking", "thinking": "done?"}, {"type": "text", "text": "All fixed, I think."}],
+                                  [tool_use("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")]])
+    first = ask(provider, agent_messages([]))
+    history = reply_items(first) + [observation(first.tool_calls[0].id, "calc.py")]
+    second = ask(provider, agent_messages(history))
+    assert not second.tool_calls
+    third = ask(provider, agent_messages(history + [{"role": "user", "content": FORMAT_ERROR}]))
+    assert third.provenance["cc_start"] == "rewound_with_message" and third.tool_calls
+    before, after = stand_in.requests()[-2], stand_in.requests()[-1]
+
+    def blocks(request):
+        return [(m["role"], json.dumps(b, sort_keys=True)) for m in _without_cache_marks(request["messages"])
+                for b in (m["content"] if isinstance(m["content"], list) else [{"type": "text", "text": m["content"]}])]
+    kept = blocks(before)
+    assert blocks(after)[:len(kept)] == kept  # every block the cache holds is unchanged, in order
+    text = json.dumps(after["messages"])
+    assert "All fixed" not in text and '"plan"' in text and FORMAT_ERROR.split("\n")[0] in text
+    assert merged(plain(after))[-1]["content"][-1]["text"] == FORMAT_ERROR

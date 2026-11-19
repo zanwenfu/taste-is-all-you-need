@@ -439,6 +439,7 @@ class ClaudeCodeProvider:
         self._reply: dict[str, Any] | None = None           # the last reply's turn, as the agent will send it back
         self._pending: list[dict[str, Any]] = []            # the last reply's calls, waiting for their results
         self._ended = False                                 # the last reply had no call: its turn ended
+        self._last_reply_id = None
         self._first_line = 0
         self._parsed_session, self._parsed, self._read_to = None, [], 0
         self._replies = 0                                   # replies this process gave
@@ -539,6 +540,7 @@ class ClaudeCodeProvider:
             raise ClaudeCodeError("protocol", f"a reply from {payload.get('model')!r} as {payload.get('role')!r}",
                                   transient=False)
         self._replies += 1
+        self._last_reply_id = payload.get("id")
         requests = self._check_requests(system, tool, request, binding.deployment)
         try:
             reply_turn, calls = self._agent_turn(payload, tool["name"])
@@ -682,6 +684,9 @@ class ClaudeCodeProvider:
         """Answer the running process if the request only adds to its conversation; else None."""
         if self._key != key or self._asked is None or self._reply is None:
             return None
+        rewound = self._rewind(key, turns)
+        if rewound:
+            return rewound
         if turns[:-2] != self._asked or turns[-2] != self._reply:
             return None
         last = turns[-1]["content"]
@@ -699,6 +704,64 @@ class ClaudeCodeProvider:
             self._launch(key, resume=True, prompt="\n\n".join(block["text"] for block in others))
             return "resumed_with_message"
         return None
+
+    def _rewind(self, key, turns):
+        """After a reply with no call, which the agent drops (mini-swe-agent puts its own message after the last
+        observation instead): Claude Code's own session is resumed at the entry before that reply, with the agent's
+        message. Everything up to there is the live conversation, byte for byte (its thinking and notes kept), so its
+        cached prefix still holds; only the dropped reply is gone, as it is from the agent's own history. (Written
+        from the agent's history instead, the conversation lacks the live turns' thinking, the cache misses after the
+        system prompt and the whole conversation is written again: measured in the paid sample, Nov 19.)"""
+        if not self._ended or self._session is None or self._asked is None:
+            return None
+        before, last, prev = turns[:-1], turns[-1]["content"], self._asked[-1]["content"]
+        if before != self._asked[:-1] or len(last) != len(prev) + 1 or last[:len(prev)] != prev:
+            return None
+        if not prev or prev[-1].get("type") != "tool_result":
+            return None  # a first message: started new from the agent's two blocks exactly (nothing cached to keep)
+        extra = last[-1]
+        if extra.get("type") != "text" or not extra.get("text"):
+            return None
+        self._finish_process()
+        at = self._rewind_point(prev)
+        if at is None:
+            return None
+        self._launch(key, resume=True, prompt=extra["text"], at=at)
+        return "rewound_with_message"
+
+    def _rewind_point(self, prev):
+        """The session file's entry just before the dropped reply, if the nearest turn at or above it is the agent's
+        last turn before that reply (its last result, or its text); else None."""
+        lines = self._lines()
+        by_uuid = {line.get("uuid"): line for line in lines if line.get("uuid")}
+        replies = [line for line in lines if line.get("type") == "assistant"
+                   and (line.get("message") or {}).get("id") == self._last_reply_id]
+        if not replies or not prev:
+            return None
+        parent = replies[0].get("parentUuid")
+        node = by_uuid.get(parent)
+        while node is not None and (node.get("type") not in ("user", "assistant") or self._continue_line(node)):
+            # Claude Code's own lines are passed over: notes, and its "Continue" after a waiting call's answer.
+            node = by_uuid.get(node.get("parentUuid"))
+        if node is None or node.get("type") != "user":
+            return None
+        content = (node.get("message") or {}).get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
+        if not blocks:
+            return None
+        found, wanted = blocks[-1], prev[-1]
+        if wanted.get("type") == "tool_result":
+            same = found.get("type") == "tool_result" and found.get("tool_use_id") == wanted.get("tool_use_id")
+        else:
+            same = found.get("type") == "text" and (found.get("text") or "").strip() == (wanted.get("text") or "").strip()
+        return parent if same else None
+
+    @staticmethod
+    def _continue_line(node):
+        content = (node.get("message") or {}).get("content") if node.get("type") == "user" else None
+        if isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
+            content = content[0].get("text")
+        return isinstance(content, str) and content.strip() == CONTINUE_LINE
 
     def _answer(self, call, text, deadline=None):
         """Answer the tool server's call for ``call`` (the next in order) with the agent's observation."""
