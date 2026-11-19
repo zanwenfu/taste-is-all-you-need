@@ -24,6 +24,12 @@ the note and the "Continue" line fall depends on how the attempt started (``cc_s
 resumed episode resumes a waiting call; within a condition it is the same at every budget. Each reply records how its
 process started, the request shape Claude Code sent and every request it made.
 
+**After a reply the agent drops.** mini-swe-agent drops a reply with no call and puts its own message after the last
+observation. Claude Code's own session is then resumed at the entry before that reply (``--resume-session-at``) with
+the agent's message (``rewound_with_message``), so every earlier block, thinking included, is unchanged and the cache
+holds. Right after keep going's rejection the cache misses once (``rewound_after_continue``: Claude Code moves its
+environment note after the new message and adds a newline to its "Continue" line).
+
 **Where an earlier conversation comes from.** A conversation the running process did not make itself (a branch's
 replayed steps, a first live call of a resumed episode, a call after a lost reply) is written by this adapter as a
 session file in Claude Code's own line format and resumed. If its last turn ends with one tool call whose result is
@@ -708,8 +714,9 @@ class ClaudeCodeProvider:
     def _rewind(self, key, turns):
         """After a reply with no call, which the agent drops (mini-swe-agent puts its own message after the last
         observation instead): Claude Code's own session is resumed at the entry before that reply, with the agent's
-        message. Everything up to there is the live conversation, byte for byte (its thinking and notes kept), so its
-        cached prefix still holds; only the dropped reply is gone, as it is from the agent's own history. (Written
+        message. Everything up to there is the live conversation (its thinking and notes kept), so its cached prefix
+        holds, except right after a waiting call's answer (``rewound_after_continue``, below); only the dropped reply
+        is gone, as it is from the agent's own history. (Written
         from the agent's history instead, the conversation lacks the live turns' thinking, the cache misses after the
         system prompt and the whole conversation is written again: measured in the paid sample, Nov 19.)"""
         if not self._ended or self._session is None or self._asked is None:
@@ -717,31 +724,39 @@ class ClaudeCodeProvider:
         before, last, prev = turns[:-1], turns[-1]["content"], self._asked[-1]["content"]
         if before != self._asked[:-1] or len(last) != len(prev) + 1 or last[:len(prev)] != prev:
             return None
-        if not prev or prev[-1].get("type") != "tool_result":
+        if not any(block.get("type") == "tool_result" for block in prev):
             return None  # a first message: started new from the agent's two blocks exactly (nothing cached to keep)
         extra = last[-1]
         if extra.get("type") != "text" or not extra.get("text"):
             return None
         self._finish_process()
-        at = self._rewind_point(prev)
-        if at is None:
+        found = self._rewind_point(prev)
+        if found is None:
             return None
+        at, after_continue = found
         self._launch(key, resume=True, prompt=extra["text"], at=at)
-        return "rewound_with_message"
+        # Right after a waiting call's answer (keep going's rejection), Claude Code's "Continue" line and its
+        # environment note close the earlier request; resumed with a message, the note moves after the message and the
+        # line gains a newline, so that cache misses once (measured by the review of 18ac562): labelled apart.
+        return "rewound_after_continue" if after_continue else "rewound_with_message"
 
     def _rewind_point(self, prev):
         """The session file's entry just before the dropped reply, if the nearest turn at or above it is the agent's
         last turn before that reply (its last result, or its text); else None."""
+        if not self._last_reply_id or not prev:
+            return None
         lines = self._lines()
         by_uuid = {line.get("uuid"): line for line in lines if line.get("uuid")}
         replies = [line for line in lines if line.get("type") == "assistant"
                    and (line.get("message") or {}).get("id") == self._last_reply_id]
-        if not replies or not prev:
+        if not replies:
             return None
         parent = replies[0].get("parentUuid")
         node = by_uuid.get(parent)
+        after_continue = False
         while node is not None and (node.get("type") not in ("user", "assistant") or self._continue_line(node)):
             # Claude Code's own lines are passed over: notes, and its "Continue" after a waiting call's answer.
+            after_continue = after_continue or self._continue_line(node)
             node = by_uuid.get(node.get("parentUuid"))
         if node is None or node.get("type") != "user":
             return None
@@ -754,7 +769,7 @@ class ClaudeCodeProvider:
             same = found.get("type") == "tool_result" and found.get("tool_use_id") == wanted.get("tool_use_id")
         else:
             same = found.get("type") == "text" and (found.get("text") or "").strip() == (wanted.get("text") or "").strip()
-        return parent if same else None
+        return (parent, after_continue) if same else None
 
     @staticmethod
     def _continue_line(node):

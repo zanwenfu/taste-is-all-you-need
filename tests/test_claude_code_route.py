@@ -502,11 +502,12 @@ def test_a_reply_without_a_call_after_the_rejection_resumes_the_same_way(stand_i
     first = ask(provider, agent_messages(history))
     assert not first.tool_calls and first.provenance["cc_start"] == "resumed_waiting_call"
     second = ask(provider, agent_messages(history + [{"role": "user", "content": FORMAT_ERROR}]))
-    assert second.tool_calls and second.provenance["cc_start"] == "rewound_with_message"
+    assert second.tool_calls and second.provenance["cc_start"] == "rewound_after_continue"
     last = merged(plain(stand_in.requests()[-1]))[-1]["content"]
     # The live session is rewound: its "Continue" line after the rejection (already seen by the model) stays.
     assert [b["type"] for b in last] == ["tool_result", "text", "text"], json.dumps(last)[:800]
-    assert last[1]["text"].strip() == "Continue from where you left off." and last[2]["text"] == FORMAT_ERROR
+    # Exactly as Claude Code merges it: its Continue line gains a newline (the reason this case misses the cache once).
+    assert last[1]["text"] == "Continue from where you left off.\n" and last[2]["text"] == FORMAT_ERROR
 
 
 @local
@@ -712,3 +713,20 @@ def test_a_dropped_reply_rewinds_claude_codes_own_session_so_the_cached_prefix_h
     text = json.dumps(after["messages"])
     assert "All fixed" not in text and '"plan"' in text and FORMAT_ERROR.split("\n")[0] in text
     assert merged(plain(after))[-1]["content"][-1]["text"] == FORMAT_ERROR
+
+
+
+@local
+def test_two_dropped_replies_in_a_row_both_rewind(stand_in):
+    """Review of 18ac562, finding 2: the second dropped reply follows [result, format error], and still rewinds."""
+    provider = stand_in.provider([[tool_use("ls")], [{"type": "text", "text": "Done."}],
+                                  [{"type": "text", "text": "Really done."}], [tool_use("pwd")]])
+    first = ask(provider, agent_messages([]))
+    history = reply_items(first) + [observation(first.tool_calls[0].id, "calc.py")]
+    assert not ask(provider, agent_messages(history)).tool_calls
+    third = ask(provider, agent_messages(history + [{"role": "user", "content": FORMAT_ERROR}]))
+    assert not third.tool_calls and third.provenance["cc_start"] == "rewound_with_message"
+    fourth = ask(provider, agent_messages(history + [{"role": "user", "content": FORMAT_ERROR},
+                                                     {"role": "user", "content": FORMAT_ERROR}]))
+    assert fourth.tool_calls and fourth.provenance["cc_start"] == "rewound_with_message"
+    assert "Done." not in json.dumps(stand_in.requests()[-1]["messages"])
