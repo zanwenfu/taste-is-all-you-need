@@ -95,6 +95,9 @@ CONTINUE_LINE = "Continue from where you left off."
 FINE_STOPS = ("end_turn", "tool_use")
 # Written in the process's home when the subscription refuses for its limit, for the run's limit guard to see.
 USAGE_MARK = "USAGE_LIMIT"
+# The additions Claude Code may send the model (rendered attachments): its environment note's three parts. Any other
+# (a reminder, a nudge, a budget note) ends the attempt: the agent would not be the study's.
+SENT_ADDITIONS = frozenset({"environment", "model", "date"})
 IDENTITY_LINES = frozenset({"You are a Claude agent, built on Anthropic's Claude Agent SDK.",
                             "You are Claude Code, Anthropic's official CLI for Claude."})
 
@@ -132,6 +135,9 @@ def child_environment(token: str, *, home: Path, max_tokens: int, environ=None) 
         "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1", "CLAUDE_CODE_DISABLE_REFUSAL_RETRY": "1",
         "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1", "CLAUDE_CODE_NO_MODEL_FALLBACK": "1",
         "FORCE_PROMPT_CACHING_5M": "1",
+        # No nudge to report progress to a user ("The user hasn't heard from you in a while..."), which Claude Code
+        # otherwise adds after a quiet stretch (found in the paid sample, Nov 19; off: tested with its thresholds forced).
+        "CLAUDE_CODE_SILENT_TURN_REMINDER": "0",
         # A call waits for the agent's command; an observation is never cut by Claude Code.
         "MCP_TOOL_TIMEOUT": "3600000", "MCP_TIMEOUT": "60000", "MAX_MCP_OUTPUT_TOKENS": "1000000",
     })
@@ -627,6 +633,12 @@ class ClaudeCodeProvider:
                 break
             time.sleep(0.02)
         problem = None
+        sent = sorted({(line.get("attachment") or {}).get("type") for line in lines[self._first_line:]
+                       if line.get("type") == "attachment" and line.get("rendered")} - SENT_ADDITIONS)
+        if sent:
+            self._forget()
+            raise ClaudeCodeError("shape", f"Claude Code sent additions beyond its environment note: {sent}",
+                                  transient=False)
         if not mine and self._process is not None and self._process.stopped_early:
             # Ended as its stream showed a reply cut short, before writing its record: nothing to check here, and
             # the next call starts a new process, which is checked.

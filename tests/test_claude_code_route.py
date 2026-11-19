@@ -730,3 +730,36 @@ def test_two_dropped_replies_in_a_row_both_rewind(stand_in):
                                                      {"role": "user", "content": FORMAT_ERROR}]))
     assert fourth.tool_calls and fourth.provenance["cc_start"] == "rewound_with_message"
     assert "Done." not in json.dumps(stand_in.requests()[-1]["messages"])
+
+
+
+@local
+def test_claude_codes_progress_nudge_is_off_and_any_other_addition_is_refused(stand_in, monkeypatch):
+    """Paid sample, Nov 19: Claude Code added "The user hasn't heard from you in a while..." after a quiet stretch.
+    Its thresholds forced low, the route's switch keeps it out; broken on purpose (switch removed), the check refuses."""
+    import taste.providers._claude_code as module
+    original = module.child_environment
+    forced = {"CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS": "1", "CLAUDE_CODE_SILENT_TURN_REMINDER_TURNS": "1"}
+    monkeypatch.setattr(module, "child_environment", lambda *a, **k: {**original(*a, **k), **forced})
+    provider = stand_in.provider([[tool_use(f"echo {i}")] for i in range(4)], delay=1.2)
+    history = []
+    for index in range(3):
+        reply = ask(provider, agent_messages(history))
+        history += reply_items(reply) + [observation(reply.tool_calls[0].id, f"out {index}")]
+        time.sleep(1.5)
+    assert not any("heard from you" in json.dumps(r["messages"]) for r in stand_in.requests())
+    provider.close()
+
+    def without_switch(*a, **k):
+        env = {**original(*a, **k), **forced}
+        env.pop("CLAUDE_CODE_SILENT_TURN_REMINDER")
+        return env
+    monkeypatch.setattr(module, "child_environment", without_switch)
+    broken = stand_in.provider([[tool_use(f"echo {i}")] for i in range(6)], delay=1.2)
+    history = []
+    with pytest.raises(ClaudeCodeError) as caught:
+        for index in range(5):
+            reply = ask(broken, agent_messages(history))
+            history += reply_items(reply) + [observation(reply.tool_calls[0].id, f"out {index}")]
+            time.sleep(1.5)
+    assert caught.value.kind == "shape" and "silent_turn_reminder" in str(caught.value)
