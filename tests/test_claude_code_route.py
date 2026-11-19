@@ -763,3 +763,25 @@ def test_claude_codes_progress_nudge_is_off_and_any_other_addition_is_refused(st
             history += reply_items(reply) + [observation(reply.tool_calls[0].id, f"out {index}")]
             time.sleep(1.5)
     assert caught.value.kind == "shape" and "silent_turn_reminder" in str(caught.value)
+
+
+
+@local
+@pytest.mark.parametrize("command", ["echo \" \u00b7 \" # a middle dot", "printf \"caf\u00e9 \U0001F600\"", "printf \"tab\\there\"", "echo \"\\u00b7\" # a JS escape written as text", "echo \"a\\\\nb\"", "printf \"\\ud83d\\ude00 \\u00e9\" # escapes written as text"])
+def test_a_command_with_non_ascii_reaches_the_agent_and_the_tool_server_alike(stand_in, command):
+    """Re-run, Nov 19: a command holding a middle dot reached the tool server unlike the reply's call (protocol stop)."""
+    provider = stand_in.provider([[tool_use(command)], [tool_use("pwd")]])
+    first = ask(provider, agent_messages([]))
+    assert first.tool_calls[0].arguments == {"command": command}  # the agent runs what the model wrote
+    second = ask(provider, agent_messages(reply_items(first) + [observation(first.tool_calls[0].id, "out")]))
+    assert second.tool_calls[0].arguments == {"command": "pwd"}
+    # Claude Code decodes a \uXXXX written as text in its own copy only; counted, never a stop.
+    written_escape = __import__("re").search(r"\\u[0-9a-fA-F]{4}", command) is not None
+    assert second.provenance["cc_inputs_reformatted"] == ("1" if written_escape else "0")
+
+
+
+def test_claude_codes_decoding_is_matched_exactly():
+    from taste.providers._claude_code import unescaped_as_claude_code
+    assert unescaped_as_claude_code({"command": 'echo "\\u00b7 \\ud83d\\ude00 \\n"'}) == {"command": 'echo "· \U0001F600 \\n"'}
+    assert unescaped_as_claude_code({"command": "plain \\t"}) == {"command": "plain \\t"}

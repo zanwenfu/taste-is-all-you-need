@@ -16,7 +16,9 @@ Claude Agent SDK."); an environment note, as a system message, once per process 
 repository: false", the host's platform, shell and OS, the date, the model's name and knowledge cutoff, and a line
 about running Python with ``-I`` on downloaded files): after the first message of a new process, or after the answer
 of a waiting call on resume; the line "Continue from where you left off." after the result of a call answered on
-resume; on a resumed session, a system message with no text and the request's own effort
+resume; in its own copy of a call (and so in its later requests), a ``\\uXXXX`` written as text turned into its
+character, while the agent runs the call as the model wrote it (``cc_inputs_reformatted``); on a resumed session,
+a system message with no text and the request's own effort
 (``output_config``) right after the first message; the tool's name with its server's prefix (``mcp__msw__bash`` for ``bash``; the reply here gives the agent its
 own name back); a tool result sent as one text block rather than a string; and its own thinking blocks kept in the
 turns it made in the running process (a conversation this adapter writes has none, as on the Anthropic route). Where
@@ -187,6 +189,22 @@ def _named(turns: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
             content.append(block)
         out.append({"role": turn["role"], "content": content})
     return out
+
+
+_UNICODE_ESCAPE = re.compile(r"\\u[0-9a-fA-F]{4}(?:\\u[0-9a-fA-F]{4})?")
+
+
+def unescaped_as_claude_code(value):
+    """A tool call's arguments as Claude Code passes them on: a ``\\uXXXX`` written as text in a string (a JavaScript
+    escape in a command, say) is turned into its character (measured, 2.1.327; nothing else differs)."""
+    if isinstance(value, str):
+        return _UNICODE_ESCAPE.sub(lambda m: m.group(0).encode("ascii").decode("unicode_escape")
+                                   .encode("utf-16", "surrogatepass").decode("utf-16"), value)
+    if isinstance(value, dict):
+        return {key: unescaped_as_claude_code(inner) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [unescaped_as_claude_code(inner) for inner in value]
+    return value
 
 
 def result_text(block: dict[str, Any]) -> str:
@@ -452,6 +470,7 @@ class ClaudeCodeProvider:
         self._pending: list[dict[str, Any]] = []            # the last reply's calls, waiting for their results
         self._ended = False                                 # the last reply had no call: its turn ended
         self._last_reply_id = None
+        self._reformatted = 0                               # calls whose text escapes Claude Code decoded (its copy)
         self._first_line = 0
         self._parsed_session, self._parsed, self._read_to = None, [], 0
         self._replies = 0                                   # replies this process gave
@@ -578,6 +597,7 @@ class ClaudeCodeProvider:
             "cc_api_retries": str(retries), "cc_dropped_streams": str(reader.dropped),
             # Requests this process recorded beyond its replies and Claude Code's own resends (a 529 resent, a broken
             # stream resent): calls the agent never saw. Counted for the process so far, so a late record still nets.
+            "cc_inputs_reformatted": str(self._reformatted),
             "cc_requests": str(requests),
             "cc_unseen_requests": str(max(0, requests - self._replies - reader.retries)),
             # The cache-write tokens this reply wrote at the 1-hour life (must be 0: the table prices 5 minutes).
@@ -797,9 +817,14 @@ class ClaudeCodeProvider:
             if event[0] == "call":
                 _, conn, asked = event
                 if asked.get("arguments") != call.get("input"):
-                    self._forget()
-                    conn.close()
-                    raise ClaudeCodeError("protocol", "the tool server's call is not the reply's call", transient=True)
+                    if asked.get("arguments") != unescaped_as_claude_code(call.get("input")):
+                        self._forget()
+                        conn.close()
+                        raise ClaudeCodeError("protocol", "the tool server's call is not the reply's call",
+                                              transient=True)
+                    # Claude Code turned a \uXXXX written as text into its character (its own copy only): the agent
+                    # ran the call as the model wrote it, as on the API route; counted and disclosed.
+                    self._reformatted += 1
                 try:
                     conn.sendall((json.dumps({"text": text}, ensure_ascii=False) + "\n").encode())
                 finally:
