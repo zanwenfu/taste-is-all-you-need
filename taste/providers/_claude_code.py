@@ -402,9 +402,17 @@ class _Process:
             return ("timeout",)
 
 
+# Where each process's home is made when the machine provides it: on the kept data disk, so that the session files,
+# FAILURES.jsonl and USAGE_LIMIT markers outlive a machine stop (a stop empties /tmp). Made by root, mode 1733: any
+# worker account may make its own private home there, none may list another's.
+PERSISTENT_HOMES = Path("/data/taste-claude-code")
+
+
 def _short_dir() -> Path:
-    """A private directory short enough for a Unix socket's path."""
-    base = os.environ.get("TASTE_CLAUDE_CODE_HOME") or "/tmp"
+    """A private directory (0700) short enough for a Unix socket's path: TASTE_CLAUDE_CODE_HOME, else the machine's
+    persistent folder if it is there and writable, else /tmp."""
+    base = os.environ.get("TASTE_CLAUDE_CODE_HOME") or (
+        str(PERSISTENT_HOMES) if PERSISTENT_HOMES.is_dir() and os.access(PERSISTENT_HOMES, os.W_OK | os.X_OK) else "/tmp")
     Path(base).mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix="tcc-", dir=base))
 

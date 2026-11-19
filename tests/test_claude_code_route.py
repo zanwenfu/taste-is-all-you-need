@@ -37,8 +37,10 @@ from taste.providers._openai import _NATIVE
 from taste.providers.azure_openai import AzureDeployment, AzureOpenAIConfig, claude_code_version, route_of
 from taste.providers.base import CompletionRequest, ProtocolFailure, SamplingConfig
 
-REAL = shutil.which("claude")
 VERSION = "2.1.327"
+# The pinned version the run uses (the laptop's own Claude Code updates itself; the machine's is pinned).
+_PINNED = Path.home() / ".local/share/claude/versions" / VERSION
+REAL = str(_PINNED) if _PINNED.is_file() else shutil.which("claude")
 MODEL = "claude-sonnet-5-5"
 TOKEN = "sk-ant-oat01-not-a-token-0123456789"
 BASH = {"type": "function", "name": "bash", "description": "Execute a bash command",
@@ -658,3 +660,17 @@ def test_a_stop_leaves_its_kind_for_the_runs_reader(stand_in, monkeypatch):
     (line,) = [json.loads(x) for x in (provider._home / "FAILURES.jsonl").read_text().splitlines()]
     assert (line["run_id"], line["kind"], line["transient"]) == ("trial-run-7", "shape", False)
     assert TOKEN not in json.dumps(line)
+
+
+
+def test_homes_go_to_the_persistent_folder_when_the_machine_has_one(tmp_path, monkeypatch):
+    import taste.providers._claude_code as module
+    monkeypatch.delenv("TASTE_CLAUDE_CODE_HOME", raising=False)
+    persistent = tmp_path / "homes"
+    monkeypatch.setattr(module, "PERSISTENT_HOMES", persistent)
+    assert str(module._short_dir()).startswith("/tmp/tcc-")  # not there: /tmp
+    persistent.mkdir(mode=0o1733)
+    made = module._short_dir()
+    assert made.parent == persistent and (made.stat().st_mode & 0o777) == 0o700
+    monkeypatch.setenv("TASTE_CLAUDE_CODE_HOME", str(tmp_path / "chosen"))
+    assert module._short_dir().parent == tmp_path / "chosen"
