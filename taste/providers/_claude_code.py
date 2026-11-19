@@ -16,7 +16,8 @@ Claude Agent SDK."); an environment note, as a system message, once per process 
 repository: false", the host's platform, shell and OS, the date, the model's name and knowledge cutoff, and a line
 about running Python with ``-I`` on downloaded files): after the first message of a new process, or after the answer
 of a waiting call on resume; the line "Continue from where you left off." after the result of a call answered on
-resume; the tool's name with its server's prefix (``mcp__msw__bash`` for ``bash``; the reply here gives the agent its
+resume; on a resumed session, a system message with no text and the request's own effort
+(``output_config``) right after the first message; the tool's name with its server's prefix (``mcp__msw__bash`` for ``bash``; the reply here gives the agent its
 own name back); a tool result sent as one text block rather than a string; and its own thinking blocks kept in the
 turns it made in the running process (a conversation this adapter writes has none, as on the Anthropic route). Where
 the note and the "Continue" line fall depends on how the attempt started (``cc_start``): a restart starts new, a
@@ -370,9 +371,9 @@ class _Process:
         return self.proc.poll() is None
 
     def kill(self):
-        for event in self.held:
-            event[1].close()
-        self.held = []
+        # The process first: a held call closed before it would reach Claude Code as an error it could answer with
+        # a model call of its own.
+        held, self.held = self.held, []
         if self.proc.poll() is None:
             self._signal(signal.SIGTERM)
             try:
@@ -381,6 +382,8 @@ class _Process:
                 self._signal(signal.SIGKILL)
         else:
             self._signal(signal.SIGKILL)  # the tool server may outlive claude in the same group
+        for event in held:
+            event[1].close()
         try:
             self.server.shutdown(socket.SHUT_RDWR)  # wakes the accepting thread (Linux)
         except OSError:
@@ -428,7 +431,6 @@ class ClaudeCodeProvider:
         self._reply: dict[str, Any] | None = None           # the last reply's turn, as the agent will send it back
         self._pending: list[dict[str, Any]] = []            # the last reply's calls, waiting for their results
         self._ended = False                                 # the last reply had no call: its turn ended
-        self._offset = 0                                    # where this process's lines begin in the session file
         self._first_line = 0
         self._parsed_session, self._parsed, self._read_to = None, [], 0
         self._replies = 0                                   # replies this process gave
@@ -480,7 +482,24 @@ class ClaudeCodeProvider:
             return self._complete(request)
         except ProtocolFailure as failure:
             self._forget()
-            raise ClaudeCodeError("protocol", str(failure), transient=False) from failure
+            error = ClaudeCodeError("protocol", str(failure), transient=False)
+            self._note_failure(request, error)
+            raise error from failure
+        except ClaudeCodeError as error:
+            self._note_failure(request, error)
+            raise
+
+    def _note_failure(self, request, error):
+        """One line in the home's FAILURES.jsonl: the trial's run id, the kind and what was said (no token, no
+        conversation). The hosted worker reports every failure that is not transient as the model service's
+        (model_unavailable); this line tells a fidelity stop (protocol, shape) from an outage or a limit."""
+        try:
+            with (self._ensure_home() / "FAILURES.jsonl").open("a") as handle:
+                handle.write(json.dumps({"at_unix": time.time(), "run_id": request.run_id, "kind": error.kind,
+                                         "transient": error.transient, "session": self._session or "",
+                                         "said": str(error)[:300]}) + "\n")
+        except OSError:
+            pass
 
     def _complete(self, request: CompletionRequest) -> Completion:
         if type(request.max_tokens) is not int or request.max_tokens < 1:
@@ -535,7 +554,10 @@ class ClaudeCodeProvider:
             "request_id": str(payload.get("id") or ""), "claude_code_version": self.version,
             "cc_session": self._session or "", "cc_start": how, "cc_starts": str(len(self.starts)),
             "cc_api_retries": str(retries), "cc_dropped_streams": str(reader.dropped),
-            "cc_requests": str(requests), "cc_unseen_requests": str(max(0, requests - self._replies)),
+            # Requests this process recorded beyond its replies and Claude Code's own resends (a 529 resent, a broken
+            # stream resent): calls the agent never saw. Counted for the process so far, so a late record still nets.
+            "cc_requests": str(requests),
+            "cc_unseen_requests": str(max(0, requests - self._replies - reader.retries)),
             # The cache-write tokens this reply wrote at the 1-hour life (must be 0: the table prices 5 minutes).
             "cc_cache_1h": str(((payload.get("usage") or {}).get("cache_creation") or {}).get("ephemeral_1h_input_tokens", 0)),
             "cc_limit_status": str(limits.get("status", "")),
@@ -677,8 +699,8 @@ class ClaudeCodeProvider:
             if event[0] == "call":
                 _, conn, asked = event
                 if asked.get("arguments") != call.get("input"):
-                    conn.close()
                     self._forget()
+                    conn.close()
                     raise ClaudeCodeError("protocol", "the tool server's call is not the reply's call", transient=True)
                 try:
                     conn.sendall((json.dumps({"text": text}, ensure_ascii=False) + "\n").encode())
@@ -787,7 +809,6 @@ class ClaudeCodeProvider:
         if sock.exists():
             sock.unlink()
         path = project_dir(home / "config", self.cwd) / f"{self._session}.jsonl"
-        self._offset = path.stat().st_size if path.exists() else 0
         self._first_line = len(self._lines()) if path.exists() else 0
         self._process = _Process(argv, env, self.cwd, prompt, str(sock))
         self._key = key

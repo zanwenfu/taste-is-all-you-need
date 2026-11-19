@@ -73,7 +73,9 @@ def serve(spec, stdin=sys.stdin):
                 continue
             try:
                 answer = _ask_provider(spec["socket"], params.get("name"), params.get("arguments") or {})
-            except OSError:
+                if "text" not in answer:
+                    raise OSError("no answer")  # an empty answer: the provider is gone
+            except (OSError, ValueError):
                 # The provider is gone: an error here would only make Claude Code ask the model again, a call nobody
                 # reads. Claude Code (this server's parent) ends instead, then its group and this server.
                 for end in (lambda: os.kill(os.getppid(), signal.SIGKILL), lambda: os.killpg(os.getpgrp(), signal.SIGKILL)):

@@ -626,3 +626,35 @@ def test_the_session_closes_the_process(stand_in):
         if getattr(item, "name", "") == "claude_code":
             item.close()
     assert process.poll() is not None and provider._process is None
+
+
+
+@local
+def test_claude_codes_own_resend_is_not_an_unseen_request(stand_in):
+    """Re-review A: a 529 resent by Claude Code is a request with no reply of its own, not a call the agent missed."""
+    provider = stand_in.provider([{"blocks": [], "fault": "http529"}, [tool_use("ls")], [tool_use("pwd")], [tool_use("id")]])
+    first = ask(provider, agent_messages([]), timeout_seconds=120)
+    history = reply_items(first) + [observation(first.tool_calls[0].id, "A")]
+    second = ask(provider, agent_messages(history))
+    history += reply_items(second) + [observation(second.tool_calls[0].id, "B")]
+    third = ask(provider, agent_messages(history))
+    assert [c.provenance["cc_unseen_requests"] for c in (first, second, third)] == ["0", "0", "0"]
+    assert int(third.provenance["cc_api_retries"]) + int(second.provenance["cc_api_retries"]) + \
+        int(first.provenance["cc_api_retries"]) >= 1
+
+
+@local
+def test_a_stop_leaves_its_kind_for_the_runs_reader(stand_in, monkeypatch):
+    """Re-review B: a fidelity stop is told apart from an outage by the home's FAILURES.jsonl (run id, kind)."""
+    import taste.providers._claude_code as module
+    original = module.child_environment
+    monkeypatch.setattr(module, "child_environment",
+                        lambda *a, **k: {**original(*a, **k), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "8000"})
+    provider = stand_in.provider([[tool_use("ls")]])
+    with pytest.raises(ClaudeCodeError):
+        provider.complete(CompletionRequest(model=MODEL, system=[], messages=agent_messages([]), tools=[BASH],
+                                            max_tokens=16384, sampling=SamplingConfig(effort="low"), role="worker",
+                                            run_id="trial-run-7"))
+    (line,) = [json.loads(x) for x in (provider._home / "FAILURES.jsonl").read_text().splitlines()]
+    assert (line["run_id"], line["kind"], line["transient"]) == ("trial-run-7", "shape", False)
+    assert TOKEN not in json.dumps(line)
