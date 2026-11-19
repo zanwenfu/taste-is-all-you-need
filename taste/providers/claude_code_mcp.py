@@ -10,12 +10,15 @@ agent's own loop produced for that call, is returned as the call's text, unchang
         spec.json: {"socket": <path>, "tool": {"name", "description", "inputSchema"}}
 
 Standard library only, so that ``-I`` (no site, no environment, no current directory) is safe. One call is passed at a
-time, in the order Claude Code sends them; a provider that is gone ends the call with an error, which ends the turn.
+time, in the order Claude Code sends them; a provider that is gone ends the process group (claude with it), so that no
+model call follows that nobody reads.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import signal
 import socket
 import sys
 
@@ -70,8 +73,11 @@ def serve(spec, stdin=sys.stdin):
                 continue
             try:
                 answer = _ask_provider(spec["socket"], params.get("name"), params.get("arguments") or {})
-            except OSError as failure:
-                answer = {"error": f"the provider is gone: {type(failure).__name__}"}
+            except OSError:
+                # The provider is gone: an error here would only make Claude Code ask the model again, a call nobody
+                # reads. The whole process group (claude and this server) ends instead.
+                os.killpg(os.getpgrp(), signal.SIGKILL)
+                return
             if "text" in answer:
                 _send({"jsonrpc": "2.0", "id": ident, "result": {
                     "content": [{"type": "text", "text": answer["text"]}], "isError": False}})

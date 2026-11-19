@@ -12,11 +12,16 @@ call, with no process start and Claude Code's own prompt caching.
 
 **What Claude Code adds**, measured with the real binary against a local stand-in for the Messages API (tests): two
 fixed system blocks before the agent's prompt (a billing header and "You are a Claude agent, built on Anthropic's
-Claude Agent SDK."); an environment note (working folder, platform, date, model name) after the first message a new
-process sends; the line "Continue from where you left off." after the result of a call answered on resume; the tool's
-name with its server's prefix (``mcp__msw__bash`` for ``bash``; the reply here gives the agent its own name back); a
-tool result sent as one text block rather than a string; and its own thinking blocks kept in the turns it made. All of
-it is the same in every condition of a study run on this route, and is recorded with each reply (provenance).
+Claude Agent SDK."); an environment note, as a system message, once per process (its working folder "/", "Is a git
+repository: false", the host's platform, shell and OS, the date, the model's name and knowledge cutoff, and a line
+about running Python with ``-I`` on downloaded files): after the first message of a new process, or after the answer
+of a waiting call on resume; the line "Continue from where you left off." after the result of a call answered on
+resume; the tool's name with its server's prefix (``mcp__msw__bash`` for ``bash``; the reply here gives the agent its
+own name back); a tool result sent as one text block rather than a string; and its own thinking blocks kept in the
+turns it made in the running process (a conversation this adapter writes has none, as on the Anthropic route). Where
+the note and the "Continue" line fall depends on how the attempt started (``cc_start``): a restart starts new, a
+resumed episode resumes a waiting call; within a condition it is the same at every budget. Each reply records how its
+process started, the request shape Claude Code sent and every request it made.
 
 **Where an earlier conversation comes from.** A conversation the running process did not make itself (a branch's
 replayed steps, a first live call of a resumed episode, a call after a lost reply) is written by this adapter as a
@@ -27,8 +32,11 @@ it with that result. Otherwise the request's last message is the resumed session
 reply yet is a new session whose first message is the request's.
 
 **Prices and limits.** Usage is read from the reply's own stream (``--include-partial-messages``: the Messages API's
-events) and priced by the table as on the Anthropic route (a cache write at the 5-minute rate), so a budget means what
-it means there. The subscription's own limit reports are recorded with each reply. A usage-limit refusal, a login
+events) and priced by the table as on the Anthropic route (a cache write at the 5-minute rate, which Claude Code is
+told to use: ``FORCE_PROMPT_CACHING_5M``), so a budget means what it means there. Claude Code's own extra calls
+(a non-streaming retry, a refusal retry or fallback, another model) are switched off; its recovery calls after a reply
+cut short or empty are prevented by ending the process as soon as the stream shows such a reply, and every request
+it records is counted against the replies seen (``cc_unseen_requests``). The subscription's own limit reports are recorded with each reply. A usage-limit refusal, a login
 failure or a refused request is not transient; a process that died, a timeout or a dropped stream is.
 
 **The token** is the route's key: passed to ``claude`` only through its environment (``CLAUDE_CODE_OAUTH_TOKEN``),
@@ -77,6 +85,9 @@ PASSED = ("PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA
 SETTINGS = {"attribution": {"commit": "", "pr": ""}, "includeCoAuthoredBy": False}
 CONTINUE_LINE = "Continue from where you left off."
 # The one line Claude Code puts before a replaced system prompt, as measured; any other is refused (see _audit).
+FINE_STOPS = ("end_turn", "tool_use")
+# Written in the process's home when the subscription refuses for its limit, for the run's limit guard to see.
+USAGE_MARK = "USAGE_LIMIT"
 IDENTITY_LINES = frozenset({"You are a Claude agent, built on Anthropic's Claude Agent SDK.",
                             "You are Claude Code, Anthropic's official CLI for Claude."})
 
@@ -109,6 +120,11 @@ def child_environment(token: str, *, home: Path, max_tokens: int, environ=None) 
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "DISABLE_AUTO_COMPACT": "1",
         # The agent's tool is offered at once, never behind a tool search.
         "ENABLE_TOOL_SEARCH": "false",
+        # No call Claude Code would make on its own: no non-streaming resend, no refusal retry or fallback, no other
+        # model; and cache writes of 5 minutes, the rate the table prices (the subscription's default is 1 hour).
+        "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1", "CLAUDE_CODE_DISABLE_REFUSAL_RETRY": "1",
+        "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1", "CLAUDE_CODE_NO_MODEL_FALLBACK": "1",
+        "FORCE_PROMPT_CACHING_5M": "1",
         # A call waits for the agent's command; an observation is never cut by Claude Code.
         "MCP_TOOL_TIMEOUT": "3600000", "MCP_TIMEOUT": "60000", "MAX_MCP_OUTPUT_TOKENS": "1000000",
     })
@@ -183,6 +199,8 @@ class StreamReader:
         self.partial: dict[int, str] = {}
         self.limits: dict[str, Any] = {}
         self.retries = 0
+        self.dropped = 0           # replies whose stream ended without a stop reason (Claude Code resends them)
+        self.stop_now = False      # a reply cut short or empty: the process must end before Claude Code goes on
         self.notes: list[str] = []
 
     def feed(self, line: str):
@@ -248,15 +266,31 @@ class StreamReader:
                     raise ProtocolFailure("a tool call's arguments in the stream are not JSON") from exc
         elif kind == "message_delta":
             delta = event.get("delta") or {}
-            if "stop_reason" in delta:
+            if delta.get("stop_reason") is not None:
                 self.current["stop_reason"] = delta.get("stop_reason")
             for name, value in (event.get("usage") or {}).items():
                 if value is not None:
                     self.current["usage"][name] = value
+            stop = self.current.get("stop_reason")
+            blocks = [self.blocks[index] for index in sorted(self.blocks)]
+            visible = any(block.get("type") == "tool_use" or (block.get("type") == "text" and block.get("text"))
+                          for block in blocks)
+            if stop is not None and (stop not in FINE_STOPS or not visible):
+                # A reply cut short, refused or with nothing visible: whole now (every block has ended), and the
+                # process must end before Claude Code answers it by itself with a call of its own.
+                message = self.current
+                message["content"] = blocks
+                self.current, self.blocks, self.partial = None, {}, {}
+                self.stop_now = True
+                return ("message", message)
         elif kind == "message_stop":
             message = self.current
             message["content"] = [self.blocks[index] for index in sorted(self.blocks)]
             self.current, self.blocks, self.partial = None, {}, {}
+            if message.get("stop_reason") is None:
+                # A stream that broke: Claude Code closes the partial reply and sends the request again.
+                self.dropped += 1
+                return None
             return ("message", message)
         return None
 
@@ -276,6 +310,7 @@ class _Process:
         os.chmod(sock_path, 0o600)
         self.server.listen(8)
         self.stderr = b""
+        self.stopped_early = False
         self.proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.PIPE if stdin_text is not None else
                                      subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      start_new_session=True)
@@ -313,9 +348,19 @@ class _Process:
             except ProtocolFailure as failure:
                 self.events.put(("broken", str(failure)))
                 continue
+            if self.reader.stop_now and not self.stopped_early:
+                # Ended here, on the reader's own thread, before Claude Code can send a recovery call of its own.
+                self.stopped_early = True
+                self._signal(signal.SIGKILL)
             if found is not None:
                 self.events.put(found)
         self.events.put(("eof", self.proc.wait()))
+
+    def _signal(self, number):
+        try:
+            os.killpg(self.proc.pid, number)
+        except (ProcessLookupError, PermissionError):
+            pass
 
     def _drain_stderr(self):
         for raw in self.proc.stderr:
@@ -329,14 +374,17 @@ class _Process:
             event[1].close()
         self.held = []
         if self.proc.poll() is None:
+            self._signal(signal.SIGTERM)
             try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
                 self.proc.wait(timeout=5)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            except subprocess.TimeoutExpired:
+                self._signal(signal.SIGKILL)
+        else:
+            self._signal(signal.SIGKILL)  # the tool server may outlive claude in the same group
+        try:
+            self.server.shutdown(socket.SHUT_RDWR)  # wakes the accepting thread (Linux)
+        except OSError:
+            pass
         try:
             self.server.close()
         finally:
@@ -360,6 +408,7 @@ def _short_dir() -> Path:
 
 class ClaudeCodeProvider:
     name = "claude_code"
+    _client = None  # the session closes a provider's HTTP client; this one has none (it closes its process: close())
 
     def __init__(self, *, route: AzureOpenAIConfig, binary: str | os.PathLike | None = None,
                  environ: dict[str, str] | None = None, home: str | os.PathLike | None = None,
@@ -379,7 +428,10 @@ class ClaudeCodeProvider:
         self._reply: dict[str, Any] | None = None           # the last reply's turn, as the agent will send it back
         self._pending: list[dict[str, Any]] = []            # the last reply's calls, waiting for their results
         self._ended = False                                 # the last reply had no call: its turn ended
-        self._audited = False                               # this process's request shape has been checked
+        self._offset = 0                                    # where this process's lines begin in the session file
+        self._first_line = 0
+        self._replies = 0                                   # replies this process gave
+        self._retries_before = 0
         self._shape: dict[str, str] = {}
         self.starts: list[str] = []
         atexit.register(self.close)
@@ -407,6 +459,11 @@ class ClaudeCodeProvider:
             self._process.kill()
             self._process = None
 
+    def _forget(self) -> None:
+        """End the process and forget the conversation: the next call starts again from the agent's."""
+        self.close()
+        self._pending, self._reply, self._asked, self._ended = [], None, None, False
+
     def is_retryable(self, exc: Exception) -> bool:
         return False  # whether to ask again is the caller's settled decision, as on the other routes
 
@@ -432,40 +489,43 @@ class ClaudeCodeProvider:
         key = ("\n\n".join(block["text"] for block in system), json.dumps(tool, sort_keys=True),
                request.sampling.effort or "", request.max_tokens, binding.deployment)
         dropped = ["temperature"] if request.sampling.temperature is not None else []
-        deadline = None
-        bound = [v for v in (request.timeout_seconds, request.request_seconds) if v is not None]
-        if bound:
-            deadline = time.monotonic() + min(bound)
+        # Every wait has a limit: the call's own, else an hour.
+        bound = [v for v in (request.timeout_seconds, request.request_seconds) if v is not None] or [3600.0]
+        deadline = time.monotonic() + min(bound)
 
         how = self._continue(key, turns, deadline)
         if how is None:
-            how = self._start(key, system, tool, turns, binding.deployment, deadline)
-        payload = self._wait_reply(deadline, how)
-        if payload.get("model") != binding.deployment:
-            self.close()
-            raise ClaudeCodeError("protocol", f"the reply was served by {payload.get('model')!r}", transient=False)
-        if not self._audited:
-            self._audit(system, tool)
-        self._asked = turns
-        reply_turn, calls = self._agent_turn(payload, tool["name"])
-        self._reply = reply_turn
-        self._pending = calls
-        self._ended = not calls
-        if payload.get("stop_reason") not in ("end_turn", "tool_use"):
-            # A reply cut short: the process is ended before Claude Code can go on by itself; the next call starts
-            # again from the conversation as the agent holds it.
-            self.close()
-            self._reply = self._asked = None
+            how = self._start(key, system, tool, turns, deadline)
+        payload = self._wait_reply(deadline)
+        if payload.get("role") != "assistant" or payload.get("model") != binding.deployment:
+            self._forget()
+            raise ClaudeCodeError("protocol", f"a reply from {payload.get('model')!r} as {payload.get('role')!r}",
+                                  transient=False)
+        self._replies += 1
+        requests = self._check_requests(system, tool, request, binding.deployment)
+        try:
+            reply_turn, calls = self._agent_turn(payload, tool["name"])
+        except ClaudeCodeError:
+            self._forget()
+            raise
+        reader = self._process.reader
+        limits, retries = dict(reader.limits), reader.retries - self._retries_before
+        self._retries_before = reader.retries
+        self._asked, self._reply, self._pending, self._ended = turns, reply_turn, calls, not calls
+        if payload.get("stop_reason") not in FINE_STOPS or not reply_turn["content"]:
+            # A reply cut short or empty: the process was ended as the stream showed it (before Claude Code could go
+            # on by itself); the next call starts again from the conversation as the agent holds it.
+            self._forget()
         completion = AnthropicRouteProvider._to_completion(self, payload, request, dropped, dropped_items,
                                                           thinking=bool(request.sampling.effort))
-        limits = self._process.reader.limits if self._process else {}
         windows = limits.get("unifiedWindows") or {}
         provenance = {
             "route": "claude_code", "endpoint": self._route.base_url, "deployment": binding.deployment,
             "deployment_type": binding.deployment_type, "served_model": binding.model,
             "request_id": str(payload.get("id") or ""), "claude_code_version": self.version,
             "cc_session": self._session or "", "cc_start": how, "cc_starts": str(len(self.starts)),
-            "cc_api_retries": str(self._process.reader.retries if self._process else 0),
+            "cc_api_retries": str(retries), "cc_dropped_streams": str(reader.dropped),
+            "cc_requests": str(requests), "cc_unseen_requests": str(max(0, requests - self._replies)),
             "cc_limit_status": str(limits.get("status", "")),
             "cc_five_hour": str((windows.get("five_hour") or {}).get("utilization", "")),
             "cc_seven_day": str((windows.get("seven_day") or {}).get("utilization", "")),
@@ -475,45 +535,83 @@ class ClaudeCodeProvider:
         }
         return replace(completion, provenance=provenance)
 
-    def _audit(self, system, tool):
-        """What Claude Code sent, from the request shape it records in its session file: one identity line and the
-        agent's system prompt, and the agent's one tool under its server's name, offered directly (no tool search).
-        Anything else ends the attempt: the agent would not be the study's."""
+    def _lines(self, whole=False):
+        """Claude Code's session file, line by line: all of it, or this process's lines (written after it started)."""
         path = project_dir(self._ensure_home() / "config", self.cwd) / f"{self._session}.jsonl"
-        shape = None
-        # Claude Code writes the line a moment after the reply's stream ends (about 0.08 s, measured).
-        give_up = time.monotonic() + AUDIT_SECONDS
-        while shape is None and time.monotonic() < give_up:
+        try:
+            with path.open("rb") as handle:
+                handle.seek(0 if whole else self._offset)
+                raw = handle.read().decode("utf-8", errors="replace")
+        except OSError:
+            return []
+        out = []
+        for line in raw.splitlines():
             try:
-                for line in path.read_text().splitlines():
-                    try:
-                        found = json.loads(line)
-                    except ValueError:
-                        continue
-                    if found.get("type") == "api-request-shape":
-                        shape = found.get("shape")
-            except OSError:
-                pass
-            if shape is None:
-                time.sleep(0.02)
+                found = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(found, dict):
+                out.append(found)
+        return out
+
+    def _check_requests(self, system, tool, request, deployment):
+        """What Claude Code sent, from its own record in the session file: each request of this process (its model,
+        output cap, effort, thinking and cache life must be the agent's), and the request shape it names (one identity
+        line and the agent's system prompt; the agent's one tool under its server's name, offered directly, with no
+        tool search). Anything else ends the attempt: the agent would not be the study's. Returns how many requests
+        the process made (more than its replies: calls the agent never saw)."""
+        # Claude Code writes its lines a moment after the reply's stream ends (about 0.08 s, measured).
+        give_up = time.monotonic() + AUDIT_SECONDS
+        while True:
+            lines = self._lines(whole=True)
+            mine = [line for line in lines[self._first_line:] if line.get("type") == "api-request"]
+            if len(mine) >= self._replies or time.monotonic() >= give_up:
+                break
+            time.sleep(0.02)
+        shapes = {line.get("shapeHash"): line.get("shape") for line in lines if line.get("type") == "api-request-shape"}
         problem = None
-        if not isinstance(shape, dict):
-            problem = "no request shape in the session file"
-        else:
-            texts = [block.get("text") for block in shape.get("system") or []]
-            expected_tool = {"name": PREFIX + tool["name"], "input_schema": tool["input_schema"]}
-            if tool.get("description"):
-                expected_tool["description"] = tool["description"]
-            if len(texts) != 2 or texts[0] not in IDENTITY_LINES or texts[1] != "\n\n".join(b["text"] for b in system):
-                problem = "the system prompt Claude Code sent is not one identity line and the agent's prompt"
-            elif shape.get("tools") != [expected_tool]:
-                problem = "the tools Claude Code sent are not the agent's one tool, offered directly"
+        if not mine and self._process is not None and self._process.stopped_early:
+            # Ended as its stream showed a reply cut short, before writing its record: nothing to check here, and
+            # the next call starts a new process, which is checked.
+            self._shape = {**self._shape, "cc_checked": "no (process ended at a reply cut short)"}
+            return 0
+        if not mine:
+            problem = "no request of this process in the session file"
+        for line in mine:
+            params = line.get("params") or {}
+            wrong = []
+            if params.get("model") != deployment:
+                wrong.append("model")
+            if params.get("max_tokens") != request.max_tokens:
+                wrong.append("max_tokens")
+            if request.sampling.effort and ((params.get("output_config") or {}).get("effort") != request.sampling.effort
+                                            or (params.get("thinking") or {}).get("type") != "adaptive"):
+                wrong.append("effort")
+            if any((entry.get("value") or {}).get("ttl") not in (None, "5m") for entry in line.get("cacheControl") or ()):
+                wrong.append("cache life")
+            shape = shapes.get(line.get("shapeHash"))
+            if not isinstance(shape, dict):
+                wrong.append("no shape")
+            else:
+                texts = [block.get("text") for block in shape.get("system") or []]
+                expected_tool = {"name": PREFIX + tool["name"], "input_schema": tool["input_schema"]}
+                if tool.get("description"):
+                    expected_tool["description"] = tool["description"]
+                if (len(texts) != 2 or texts[0] not in IDENTITY_LINES
+                        or texts[1] != "\n\n".join(b["text"] for b in system)):
+                    wrong.append("system prompt")
+                elif shape.get("tools") != [expected_tool]:
+                    wrong.append("tools")
+                else:
+                    digest = hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
+                    self._shape = {"cc_identity": texts[0], "cc_shape_sha256": digest, "cc_checked": "yes"}
+            if wrong:
+                problem = f"a request Claude Code sent differs in {wrong}"
+                break
         if problem:
-            self.close()
+            self._forget()
             raise ClaudeCodeError("shape", problem, transient=False)
-        digest = hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
-        self._shape = {"cc_identity": texts[0], "cc_shape_sha256": digest}
-        self._audited = True
+        return len(mine)
 
     def _agent_turn(self, payload, tool):
         """The reply as the agent's next request will carry it, and its calls (named as the agent knows them)."""
@@ -527,7 +625,7 @@ class ClaudeCodeProvider:
                 content.append({"type": "tool_use", "id": block["id"], "name": tool, "input": block.get("input") or {}})
             elif block.get("type") == "text" and block.get("text"):
                 content.append({"type": "text", "text": block["text"]})
-        if payload.get("stop_reason") not in ("end_turn", "tool_use"):
+        if payload.get("stop_reason") not in FINE_STOPS:
             calls = []  # a reply cut short authorizes no call (as the Anthropic route reads it)
         return {"role": "assistant", "content": content}, calls
 
@@ -547,10 +645,9 @@ class ClaudeCodeProvider:
                 self._answer(call, result_text(block), deadline)
             return "continued"
         if self._ended and not results and others and all(block.get("type") == "text" for block in others):
-            # The last reply called nothing, so its turn ended: the same session goes on with the user's message.
+            # An agent that sends a reply with no call back, then its own message: the session goes on with it.
             self._finish_process()
-            prompt = "\n\n".join(block["text"] for block in others)
-            self._launch(key, resume=True, prompt=prompt)
+            self._launch(key, resume=True, prompt="\n\n".join(block["text"] for block in others))
             return "resumed_with_message"
         return None
 
@@ -562,6 +659,7 @@ class ClaudeCodeProvider:
                 _, conn, asked = event
                 if asked.get("arguments") != call.get("input"):
                     conn.close()
+                    self._forget()
                     raise ClaudeCodeError("protocol", "the tool server's call is not the reply's call", transient=True)
                 try:
                     conn.sendall((json.dumps({"text": text}, ensure_ascii=False) + "\n").encode())
@@ -570,54 +668,70 @@ class ClaudeCodeProvider:
                 return
             self._fail(event)
 
-    def _start(self, key, system, tool, turns, deployment, deadline):
-        """A fresh process for a conversation the running one did not make."""
-        self.close()
-        self._pending, self._reply, self._asked, self._ended = [], None, None, False
+    def _start(self, key, system, tool, turns, deadline):
+        """A fresh process for a conversation the running one did not make: written as a session file and resumed.
+
+        The request's last turn is the user's. After a reply with calls it holds their results, then perhaps the
+        agent's own text (mini-swe-agent's message after a reply it could not parse goes after the last observation):
+        with text, everything but the last text block is written and the last block is the resumed session's prompt
+        (resumed at the written turn, so that the prompt joins it);
+        without, every result but the last is written and the last call is left waiting, then answered."""
+        self._forget()
         home = self._ensure_home()
         session = str(uuid.uuid4())
         self._session = session
         self._write_config(home, system, tool)
-        if len(turns) == 1:
-            texts = [block for block in turns[0]["content"] if block.get("type") == "text"]
-            if len(texts) != len(turns[0]["content"]):
-                raise ProtocolFailure("a first message holds only text")
-            self._launch(key, resume=False, prompt="\n\n".join(block["text"] for block in texts))
-            return "new"
         earlier, last = turns[:-1], turns[-1]
+        results = [block for block in last["content"] if block.get("type") == "tool_result"]
+        others = [block for block in last["content"] if block.get("type") != "tool_result"]
+        if any(block.get("type") != "text" for block in others):
+            raise ProtocolFailure("the request's last turn holds more than results and text")
+        if not earlier:
+            if results or not others:
+                raise ProtocolFailure("a first turn holds the agent's text only")
+            if len(others) == 1:
+                self._launch(key, resume=False, prompt=others[0]["text"])
+                return "new"
+            # A first message of several blocks (the task, then the agent's message after a reply it could not
+            # parse) is sent whole, as one typed message.
+            self._launch(key, resume=False, prompt=None, content=others)
+            return "new"
         if earlier[-1]["role"] != "assistant":
             raise ProtocolFailure("the turn before the request's last is the model's")
         named = _named(earlier, tool["name"])
         waiting = [block for block in named[-1]["content"] if block.get("type") == "tool_use"]
-        results = [block for block in last["content"] if block.get("type") == "tool_result"]
-        others = [block for block in last["content"] if block.get("type") != "tool_result"]
-        directory = project_dir(home / "config", self.cwd)
+        if [block["tool_use_id"] for block in results] != [block["id"] for block in waiting]:
+            raise ProtocolFailure("the request's results do not answer the last reply's calls, in order")
+        if others:
+            tail = results + others[:-1]
+            at = self._write_session(session, named + ([{"role": "user", "content": tail}] if tail else []))
+            self._launch(key, resume=True, prompt=others[-1]["text"], at=at)
+            return "resumed_with_message"
+        if not waiting:
+            raise ProtocolFailure("the request's last turn is empty")
+        written = named + ([{"role": "user", "content": results[:-1]}] if len(results) > 1 else [])
+        self._write_session(session, written, deferred=waiting[-1])
+        self._launch(key, resume=True, prompt=None)
+        started = time.monotonic() + START_SECONDS
+        call = dict(waiting[-1], input=waiting[-1].get("input") or {})
+        self._answer(call, result_text(results[-1]), started if deadline is None else min(deadline, started))
+        return "resumed_waiting_call"
+
+    def _write_session(self, session, turns, *, deferred=None):
+        directory = project_dir(self._ensure_home() / "config", self.cwd)
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{session}.jsonl"
-        if waiting:
-            if len(waiting) != 1:
-                raise ClaudeCodeError("protocol", f"{len(waiting)} calls wait for results; one can be resumed",
-                                      transient=False)
-            if others or [block["tool_use_id"] for block in results] != [waiting[0]["id"]]:
-                raise ProtocolFailure("the request's last message is not the waiting call's result")
-            lines = session_lines(session, self.cwd, self.version, deployment, named, deferred=waiting[0])
-            path.write_text("".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines))
-            self._launch(key, resume=True, prompt=None)
-            call = dict(waiting[0], input=waiting[0].get("input") or {})
-            started = time.monotonic() + START_SECONDS
-            self._answer(call, result_text(results[0]), started if deadline is None else min(deadline, started))
-            return "resumed_waiting_call"
-        if results or not others or any(block.get("type") != "text" for block in others):
-            raise ProtocolFailure("after a reply with no call, the request's last message is text")
-        lines = session_lines(session, self.cwd, self.version, deployment, named)
-        path.write_text("".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines))
-        self._launch(key, resume=True, prompt="\n\n".join(block["text"] for block in others))
-        return "resumed_with_message"
+        lines = session_lines(session, self.cwd, self.version, self._key_model, turns, deferred=deferred)
+        (directory / f"{session}.jsonl").write_text("".join(json.dumps(line, ensure_ascii=False) + "\n"
+                                                            for line in lines))
+        return [line for line in lines if line["type"] in ("user", "assistant")][-1]["uuid"]
 
     def _write_config(self, home, system, tool):
         (home / "system.txt").write_text("\n\n".join(block["text"] for block in system))
+        # The tool's results are passed whole: Claude Code otherwise swaps a result over about 50,000 characters for
+        # a file path and a preview (measured); this server's own limit is set far above any observation.
         spec = {"socket": str(home / "s"), "tool": {"name": tool["name"], "description": tool.get("description", ""),
-                                                   "inputSchema": tool["input_schema"]}}
+                                                   "inputSchema": tool["input_schema"],
+                                                   "_meta": {"anthropic/maxResultSizeChars": 2_000_000}}}
         (home / "tool.json").write_text(json.dumps(spec, ensure_ascii=False))
         # The tool server needs the standard library only; the caller's own interpreter is always there.
         python = os.environ.get("TASTE_CLAUDE_CODE_PYTHON") or sys.executable or shutil.which("python3")
@@ -627,7 +741,11 @@ class ClaudeCodeProvider:
         (home / "settings.json").write_text(json.dumps(SETTINGS))
         self._tool_name = tool["name"]
 
-    def _launch(self, key, *, resume, prompt):
+    @property
+    def _key_model(self):
+        return self._route.deployments[0].deployment
+
+    def _launch(self, key, *, resume, prompt, at=None, content=None):
         home = self._ensure_home()
         model, effort, max_tokens = key[4], key[2], key[3]
         argv = [str(self.binary), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
@@ -638,13 +756,23 @@ class ClaudeCodeProvider:
         if effort:
             argv += ["--effort", effort]
         argv += ["--resume", self._session] if resume else ["--session-id", self._session]
+        if content is not None:
+            argv += ["--input-format", "stream-json"]
+            prompt = json.dumps({"type": "user", "message": {"role": "user", "content": content}}, ensure_ascii=False) + "\n"
+        if at is not None:
+            # Resuming at the written file's last turn makes the prompt part of that turn, as the agent sent it;
+            # a plain resume would put a turn of its own ("No response requested.") between them (measured).
+            argv += ["--resume-session-at", at]
         env = child_environment(self._route.api_key, home=home, max_tokens=max_tokens, environ=self._environ)
         sock = home / "s"
         if sock.exists():
             sock.unlink()
+        path = project_dir(home / "config", self.cwd) / f"{self._session}.jsonl"
+        self._offset = path.stat().st_size if path.exists() else 0
+        self._first_line = len(self._lines(whole=True)) if path.exists() else 0
         self._process = _Process(argv, env, self.cwd, prompt, str(sock))
         self._key = key
-        self._audited = False
+        self._replies, self._retries_before = 0, 0
         self.starts.append("resume" if resume else "new")
 
     def _finish_process(self):
@@ -658,25 +786,22 @@ class ClaudeCodeProvider:
                 break
         self.close()
 
-    def _wait_reply(self, deadline, how):
+    def _wait_reply(self, deadline):
         while True:
             event = self._process.next(deadline)
             if event[0] == "message":
-                payload = event[1]
-                if payload.get("role") != "assistant":
-                    raise ClaudeCodeError("protocol", "a reply in the stream is not the model's", transient=True)
-                return payload
+                return event[1]
             if event[0] == "call":
                 self._process.held.append(event)
                 continue
             self._fail(event)
 
     def _fail(self, event):
-        """Any event but the one waited for: the process is ended, and the reason typed."""
-        reader = self._process.reader if self._process else StreamReader()
-        stderr = self._process.stderr.decode("utf-8", errors="replace") if self._process else ""
-        self.close()
-        self._pending, self._reply, self._asked = [], None, None
+        """Any event but the one waited for: the process is ended, and the reason typed (by the HTTP status Claude
+        Code reports when there is one, by its words only when there is none)."""
+        process = self._process
+        reader = process.reader if process else StreamReader()
+        self._forget()
         kind = event[0]
         if kind == "timeout":
             raise ClaudeCodeError("timeout", "no reply before the deadline", transient=True)
@@ -685,18 +810,30 @@ class ClaudeCodeProvider:
         if kind == "call":
             event[1].close()
             raise ClaudeCodeError("protocol", "an unexpected tool call", transient=True)
-        detail = ""
-        status = None
+        detail, status = "", None
         if kind == "result":
             detail = str(event[1].get("result") or event[1].get("subtype") or "")
             status = event[1].get("api_error_status")
-        text = " ".join([detail, *reader.notes, stderr[-500:]]).strip()
+        text = " ".join([detail, *reader.notes]).strip()[:1000]
         lowered = text.lower()
-        if reader.limits.get("status") == "rejected" or "usage limit" in lowered or "hit your limit" in lowered:
+        limited = reader.limits.get("status") == "rejected" or "usage limit" in lowered or "hit your limit" in lowered
+        if (status == 429 and limited) or (status is None and limited and kind == "result"):
+            self._mark_usage_limit(reader.limits, text)
             raise ClaudeCodeError("usage_limit", text or "the subscription's limit was reached", transient=False)
-        if status in (401, 403) or "oauth" in lowered or "invalid api key" in lowered or "log in" in lowered \
-                or "authentication" in lowered:
+        if status in (401, 403) or (status is None and any(word in lowered for word in (
+                "invalid api key", "please run /login", "oauth token", "authentication_error"))):
             raise ClaudeCodeError("login", text or "the token was refused", transient=False)
-        if status == 400 or "invalid_request" in lowered:
+        if status in (400, 404, 413) or (status is None and "invalid_request" in lowered):
             raise ClaudeCodeError("refused", text, transient=False)
         raise ClaudeCodeError("ended", text or f"the process ended ({kind})", transient=True)
+
+    def _mark_usage_limit(self, limits, text):
+        """A file the run's limit guard sees: the subscription refused for its limit (no token, no conversation)."""
+        try:
+            windows = limits.get("unifiedWindows") or {}
+            (self._ensure_home() / USAGE_MARK).write_text(json.dumps({
+                "at_unix": time.time(), "status": limits.get("status"), "type": limits.get("rateLimitType"),
+                "resets": {name: (value or {}).get("resetsAt") for name, value in windows.items()},
+                "said": text[:300]}))
+        except OSError:
+            pass

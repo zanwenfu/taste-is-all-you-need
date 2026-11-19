@@ -4,8 +4,9 @@
     TASTE_CC_LOCAL_CLAUDE=1 nice -n 10 python -m pytest tests/test_claude_code_route.py
 
 The opt-in part runs the real binary against a local stand-in for the Messages API (``tests.cc_route_mock_api``)
-with a dummy key that is not a key; on macOS under ``sandbox-exec`` with outbound network allowed only to this
-machine. The subscription's token is never read. The tests read every request the binary sent.
+in the subscription's own mode (a dummy subscription token that is not one, as the run passes the real one); on
+macOS under ``sandbox-exec`` with outbound network allowed only to this machine. The subscription's real token is
+never read. The tests read every request the binary sent.
 """
 
 from __future__ import annotations
@@ -249,9 +250,9 @@ def stand_in(tmp_path):
             time.sleep(0.05)
         sandbox = f"sandbox-exec -f {shlex.quote(str(profile))} " if shutil.which("sandbox-exec") else ""
         wrapper = tmp_path / "claude-local"
-        wrapper.write_text("#!/bin/sh\nunset CLAUDE_CODE_OAUTH_TOKEN\n"
+        # The subscription's mode: the dummy token the provider passes stays; only the service is the stand-in.
+        wrapper.write_text("#!/bin/sh\nunset ANTHROPIC_API_KEY\n"
                            f"export ANTHROPIC_BASE_URL=http://127.0.0.1:{port_file.read_text()}\n"
-                           "export ANTHROPIC_API_KEY=mock-not-a-key\n"
                            f"exec {sandbox}{shlex.quote(os.path.realpath(REAL))} \"$@\"\n")
         wrapper.chmod(0o755)
         home = Path(f"/tmp/tcct-{os.getpid()}-{len(made)}")
@@ -266,7 +267,12 @@ def stand_in(tmp_path):
             return start(script, **kw)
 
         def requests(self):
-            lines = (tmp_path / "api.jsonl").read_text().splitlines()
+            """The agent loop's requests (those offering a tool)."""
+            return [body for body in self.all() if body.get("tools")]
+
+        def all(self):
+            path = tmp_path / "api.jsonl"
+            lines = path.read_text().splitlines() if path.exists() else []
             return [json.loads(line) for line in lines if "_path" not in line]
 
     yield StandIn()
@@ -295,6 +301,19 @@ def plain(request):
     return [m for m in request["messages"] if m["role"] != "system"]
 
 
+def merged(turns):
+    """Turns as the Messages API reads them: consecutive turns of one role are one turn (a string is one text block)."""
+    out = []
+    for turn in turns:
+        content = turn["content"] if isinstance(turn["content"], list) else [{"type": "text", "text": turn["content"]}]
+        content = [{k: v for k, v in block.items() if k != "cache_control"} for block in content]
+        if out and out[-1]["role"] == turn["role"]:
+            out[-1]["content"] += content
+        else:
+            out.append({"role": turn["role"], "content": content})
+    return out
+
+
 @local
 def test_restart_runs_the_agents_loop_through_one_process(stand_in):
     provider = stand_in.provider([[{"type": "text", "text": "Look first."}, tool_use("ls")],
@@ -310,7 +329,9 @@ def test_restart_runs_the_agents_loop_through_one_process(stand_in):
     assert second.tool_calls[0].arguments == {"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}
     assert second.provenance["cc_start"] == "continued" and provider.starts == ["new"]  # one process for both calls
     requests = stand_in.requests()
-    assert len(requests) == 2  # one model call a step, nothing else
+    assert len(requests) == 2 and len(stand_in.all()) == 2  # one model call a step, nothing else
+    assert second.provenance["cc_requests"] == "2" and second.provenance["cc_unseen_requests"] == "0"
+    assert all("1h" not in json.dumps(r.get("system")) + json.dumps(r["messages"]) for r in requests)  # 5-minute cache
     one = requests[0]
     assert [b["text"] for b in one["system"]][1:] == ["You are a Claude agent, built on Anthropic's Claude Agent SDK.", SYSTEM]
     assert one["system"][0]["text"].startswith("x-anthropic-billing-header")
@@ -433,3 +454,162 @@ def test_the_shape_audit_catches_another_system_prompt(stand_in, monkeypatch):
     with pytest.raises(ClaudeCodeError) as caught:
         ask(provider, agent_messages([]))
     assert caught.value.kind == "shape"
+
+
+# mini-swe-agent's own message after a reply it cannot parse (its "mini" configuration's format error, in part).
+FORMAT_ERROR = ("Tool call error:\n\n<error>\nNo tool calls found in the response. Every response MUST include at least one "
+                "tool call.\n</error>\n\nHere is general guidance on how to submit correct toolcalls:")
+
+
+def wait_quiet(stand_in, seconds=1.5):
+    time.sleep(seconds)
+    return stand_in.all()
+
+
+@local
+def test_a_reply_without_a_call_after_a_step_resumes_with_the_agents_message_after_the_observation(stand_in):
+    """Review B1: mini drops a reply it cannot parse and puts its message after the last observation."""
+    provider = stand_in.provider([[tool_use("ls")], [{"type": "text", "text": "All fixed, I think."}], [tool_use("pwd")]])
+    first = ask(provider, agent_messages([]))
+    history = reply_items(first) + [observation(first.tool_calls[0].id, "calc.py")]
+    second = ask(provider, agent_messages(history))
+    assert not second.tool_calls
+    third = ask(provider, agent_messages(history + [{"role": "user", "content": FORMAT_ERROR}]))
+    assert third.tool_calls[0].arguments == {"command": "pwd"} and third.provenance["cc_start"] == "resumed_with_message"
+    turns = merged(plain(stand_in.requests()[-1]))
+    assert len(turns) == 3 and turns[1]["content"][-1]["name"] == PREFIX + "bash", json.dumps(turns)[:1500]
+    assert [b["type"] for b in turns[2]["content"]] == ["tool_result", "text"]
+    assert turns[2]["content"][1]["text"] == FORMAT_ERROR  # no "Continue" line, no text reply kept
+    assert "All fixed" not in json.dumps(turns)
+
+
+@local
+def test_a_reply_without_a_call_after_the_rejection_resumes_the_same_way(stand_in):
+    provider = stand_in.provider([[{"type": "text", "text": "The reviewer is wrong."}], [tool_use("cat calc.py")]])
+    history = [native({"type": "function_call", "call_id": "toolu_s", "name": "bash",
+                       "arguments": json.dumps({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}),
+                       "status": "completed"}),
+               observation("toolu_s", "A reviewer rejected the submission: add() returns the difference.")]
+    first = ask(provider, agent_messages(history))
+    assert not first.tool_calls and first.provenance["cc_start"] == "resumed_waiting_call"
+    second = ask(provider, agent_messages(history + [{"role": "user", "content": FORMAT_ERROR}]))
+    assert second.tool_calls and second.provenance["cc_start"] == "resumed_with_message"
+    last = merged(plain(stand_in.requests()[-1]))[-1]["content"]
+    assert [b["type"] for b in last] == ["tool_result", "text"] and last[1]["text"] == FORMAT_ERROR, json.dumps(last)[:800]
+
+
+@local
+def test_a_first_step_format_error_keeps_two_text_blocks(stand_in):
+    provider = stand_in.provider([[{"type": "text", "text": "Hmm."}], [tool_use("ls")]])
+    first = ask(provider, agent_messages([]))
+    second = ask(provider, agent_messages([{"role": "user", "content": FORMAT_ERROR}]))
+    assert not first.tool_calls and second.tool_calls
+    turns = merged(plain(stand_in.requests()[-1]))
+    assert turns == [{"role": "user", "content": [{"type": "text", "text": TASK}, {"type": "text", "text": FORMAT_ERROR}]}]
+
+
+@local
+def test_a_broken_stream_is_resent_by_claude_code_and_the_agent_gets_the_whole_reply(stand_in):
+    """Review S1: a stream cut after its first events is not a reply; Claude Code's resend is."""
+    provider = stand_in.provider([{"blocks": [tool_use("ls")], "fault": "cut_after_start"}, [tool_use("ls -la")]])
+    first = ask(provider, agent_messages([]), timeout_seconds=120)
+    assert first.tool_calls[0].arguments == {"command": "ls -la"} and first.stop_reason == "tool_use"
+    assert first.provenance["cc_dropped_streams"] == "1"
+
+
+@local
+def test_a_long_observation_reaches_the_model_whole(stand_in):
+    """Review S2: Claude Code swapped results over about 50,000 characters for a path; the tool's _meta stops it."""
+    provider = stand_in.provider([[tool_use("cat big")], [tool_use("pwd")]])
+    first = ask(provider, agent_messages([]))
+    big = "<output>" + "&é" * 150_000 + "</output>"
+    ask(provider, agent_messages(reply_items(first) + [observation(first.tool_calls[0].id, big)]))
+    sent = plain(stand_in.requests()[-1])[-1]["content"][0]["content"]
+    assert "".join(part["text"] for part in sent) == big
+
+
+@local
+def test_a_reply_cut_short_is_returned_and_claude_code_asks_nothing_more(stand_in):
+    """Review S3: on max_tokens Claude Code would ask the model to go on by itself; the process ends first."""
+    provider = stand_in.provider([{"blocks": [{"type": "text", "text": "partial"}], "stop": "max_tokens"},
+                                  [tool_use("never")]])
+    first = ask(provider, agent_messages([]))
+    assert first.stop_reason == "max_tokens" and not first.tool_calls and provider._process is None
+    assert len(wait_quiet(stand_in)) == 1
+
+
+@local
+def test_a_reply_with_nothing_visible_is_returned_and_claude_code_asks_nothing_more(stand_in):
+    provider = stand_in.provider([[{"type": "thinking", "thinking": "..."}], [tool_use("never")]])
+    first = ask(provider, agent_messages([]))
+    assert not first.tool_calls and not first.text_blocks and provider._process is None
+    assert len(wait_quiet(stand_in)) == 1
+
+
+@local
+def test_a_refusal_is_returned_and_claude_code_asks_nothing_more(stand_in):
+    provider = stand_in.provider([{"blocks": [{"type": "text", "text": "I can't help."}], "stop": "refusal"},
+                                  [tool_use("never")]])
+    first = ask(provider, agent_messages([]))
+    assert first.stop_reason == "refusal" and provider._process is None
+    assert len(wait_quiet(stand_in)) == 1
+
+
+@local
+def test_two_waiting_calls_after_a_lost_process_resume_with_the_first_result_written(stand_in):
+    """Review S6: the first result goes into the session file, the last call is left waiting and answered."""
+    provider = stand_in.provider([[tool_use("ls"), tool_use("pwd")], [tool_use("id")]])
+    first = ask(provider, agent_messages([]))
+    provider.close()
+    history = reply_items(first) + [observation(first.tool_calls[0].id, "A"), observation(first.tool_calls[1].id, "B")]
+    second = ask(provider, agent_messages(history))
+    assert second.tool_calls[0].arguments == {"command": "id"} and second.provenance["cc_start"] == "resumed_waiting_call"
+    results = [b for b in merged(plain(stand_in.requests()[-1]))[-1]["content"] if b["type"] == "tool_result"]
+    texts = [r["content"] if isinstance(r["content"], str) else r["content"][0]["text"] for r in results]
+    assert [r["tool_use_id"] for r in results] == [c.id for c in first.tool_calls] and texts == ["A", "B"]
+
+
+@local
+def test_the_subscriptions_limit_is_typed_and_marked_for_the_guard(stand_in):
+    provider = stand_in.provider([{"blocks": [], "fault": "http429_usage"}] * 12)
+    with pytest.raises(ClaudeCodeError) as caught:
+        ask(provider, agent_messages([]), timeout_seconds=120)
+    assert caught.value.kind == "usage_limit" and not caught.value.transient
+    mark = json.loads((provider._home / "USAGE_LIMIT").read_text())
+    assert TOKEN not in json.dumps(mark) and provider._process is None
+
+
+@local
+def test_a_refused_login_is_not_transient(stand_in):
+    provider = stand_in.provider([{"blocks": [], "fault": "http401"}] * 12)
+    with pytest.raises(ClaudeCodeError) as caught:
+        ask(provider, agent_messages([]), timeout_seconds=180)
+    assert caught.value.kind == "login" and not caught.value.transient
+
+
+@local
+def test_the_request_audit_catches_another_output_cap(stand_in, monkeypatch):
+    """Broken on purpose: Claude Code told another output cap than the agent's is caught from its request record."""
+    import taste.providers._claude_code as module
+    original = module.child_environment
+    monkeypatch.setattr(module, "child_environment",
+                        lambda *a, **k: {**original(*a, **k), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "8000"})
+    provider = stand_in.provider([[tool_use("ls")]])
+    with pytest.raises(ClaudeCodeError) as caught:
+        ask(provider, agent_messages([]))
+    assert caught.value.kind == "shape" and "max_tokens" in str(caught.value)
+
+
+@local
+def test_the_session_closes_the_process(stand_in):
+    """Review B2: the response session closes providers; this one has no HTTP client and ends its process."""
+    provider = stand_in.provider([[tool_use("ls")]])
+    assert provider._client is None
+    ask(provider, agent_messages([]))
+    process = provider._process.proc
+    llm = LLM(azure_openai=route(), max_attempts=1, load_env_file=False)
+    llm._providers["claude_code"] = provider
+    for item in llm._providers.values():  # the loop ResponsesSession.close runs
+        if getattr(item, "name", "") == "claude_code":
+            item.close()
+    assert process.poll() is not None and provider._process is None

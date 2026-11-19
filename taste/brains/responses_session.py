@@ -655,7 +655,9 @@ class ResponsesSession:
             raise ResponsesFenced("cannot release an active Responses call")
         try:
             for provider in self._llm._providers.values():
-                if provider._client is not None:
+                if getattr(provider, "name", "") == "claude_code":
+                    provider.close()  # its claude process ends with the session
+                elif provider._client is not None:
                     provider._client.close()
         finally:
             self._release()
