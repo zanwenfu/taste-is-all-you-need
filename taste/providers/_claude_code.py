@@ -147,6 +147,11 @@ def child_environment(token: str, *, home: Path, max_tokens: int, environ=None) 
         # its environment note stays (tested), and the check below refuses anything else that reaches the model.
         "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1", "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
         "CLAUDE_CODE_MODEL_CAPABILITIES": "-elapsed_time_reminder,-total_tokens_reminder,-timed_silent_turn_reminder",
+        # The child's clock reads US Eastern standard time (UTC-5, no daylight saving), never the machine's zone:
+        # every episode's environment note gives that date, and Claude Code's "The date has changed" note (refused
+        # below, after its call is paid) can come only at 00:00 ET, not at a UTC machine's midnight (7 pm ET). Batches
+        # end before 00:00 ET. A whole-hour Etc zone is honoured; POSIX and GMT+hh:mm offsets are not (review, Nov 19).
+        "TZ": "Etc/GMT+5",
         # A call waits for the agent's command; an observation is never cut by Claude Code.
         "MCP_TOOL_TIMEOUT": "3600000", "MCP_TIMEOUT": "60000", "MAX_MCP_OUTPUT_TOKENS": "1000000",
     })
@@ -805,9 +810,10 @@ class ClaudeCodeProvider:
             return None
         at, after_continue = found
         self._launch(key, resume=True, prompt=extra["text"], at=at)
-        # Where Claude Code's environment note (or its "Continue" line after keep going's rejection) closed the earlier
-        # request, the note moves after the message (and the line gains a newline), so that cache misses once
-        # (measured by the reviews of 18ac562 and 11e0a3e): labelled apart, priced as it comes.
+        # Where Claude Code's environment note (or its "Continue" line after keep going's rejection) is in the earlier
+        # request's last turn, the note moves after the message (and the line gains a newline), so that cache misses
+        # once (measured by the reviews of 18ac562, 11e0a3e and 29533da): labelled apart, priced as it comes. (A text
+        # that closed the last turn, the agent's earlier format error, also gains a newline: only it is written again.)
         return "rewound_after_continue" if after_continue else "rewound_with_message"
 
     def _rewind_point(self, prev):
@@ -831,6 +837,13 @@ class ClaudeCodeProvider:
             node = by_uuid.get(node.get("parentUuid"))
         if node is None or node.get("type") != "user":
             return None
+        above = by_uuid.get(node.get("parentUuid"))
+        while above is not None and above.get("type") != "assistant":
+            # The same turn's lines above the agent's last message: a note or Continue line there also moves after
+            # the new message (keep going's rejection, then two drops: review of 29533da, M1).
+            after_continue = (after_continue or self._continue_line(above)
+                              or (above.get("attachment") or {}).get("type") == "environment")
+            above = by_uuid.get(above.get("parentUuid"))
         content = (node.get("message") or {}).get("content")
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
         if not blocks:

@@ -92,6 +92,11 @@ def test_the_child_environment_is_an_allowlist():
     assert not any(name.startswith(("ANTHROPIC_", "AWS_", "AZURE_")) for name in env)
 
 
+def test_the_childs_clock_is_eastern_standard_time_whatever_the_machines_zone():
+    env = child_environment(TOKEN, home=Path("/tmp/x"), max_tokens=16384, environ={"PATH": "/usr/bin", "TZ": "UTC"})
+    assert env["TZ"] == "Etc/GMT+5"  # UTC-5: its midnight is 00:00 ET, outside the batch window
+
+
 # ---------------------------------------------------------------- the stream
 
 
@@ -240,16 +245,16 @@ def stand_in(tmp_path):
                        '(allow network-outbound (remote unix-socket))\n')
     servers, made = [], []
 
+    logs = {}
+
     def start(script, *, delay=0.0):
-        (tmp_path / "script.json").write_text(json.dumps(script))
-        port_file = tmp_path / "port"
-        if port_file.exists():
-            port_file.unlink()
-        log = tmp_path / "api.jsonl"
-        if log.exists():
-            log.unlink()
+        folder = tmp_path / f"stand-in-{len(made)}"  # each provider its own stand-in, so two can run at once
+        folder.mkdir()
+        (folder / "script.json").write_text(json.dumps(script))
+        port_file = folder / "port"
+        log = folder / "api.jsonl"
         server = subprocess.Popen([sys.executable, "-I", str(Path(__file__).with_name("cc_route_mock_api.py")),
-                                   "--script", str(tmp_path / "script.json"), "--log", str(log),
+                                   "--script", str(folder / "script.json"), "--log", str(log),
                                    "--port-file", str(port_file)] + (["--delay", str(delay)] if delay else []))
         servers.append(server)
         for _ in range(200):
@@ -268,18 +273,19 @@ def stand_in(tmp_path):
         provider = ClaudeCodeProvider(route=route(), binary=wrapper, home=home,
                                       environ={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"})
         made.append(provider)
+        logs[id(provider)] = log
         return provider
 
     class StandIn:
         def provider(self, script, **kw):
             return start(script, **kw)
 
-        def requests(self):
-            """The agent loop's requests (those offering a tool)."""
-            return [body for body in self.all() if body.get("tools")]
+        def requests(self, provider=None):
+            """The agent loop's requests (those offering a tool), to the given provider's stand-in or the latest."""
+            return [body for body in self.all(provider) if body.get("tools")]
 
-        def all(self):
-            path = tmp_path / "api.jsonl"
+        def all(self, provider=None):
+            path = logs[id(provider if provider is not None else made[-1])]
             lines = path.read_text().splitlines() if path.exists() else []
             return [json.loads(line) for line in lines if "_path" not in line]
 
@@ -731,6 +737,13 @@ def test_two_dropped_replies_in_a_row_both_rewind(stand_in):
                                                      {"role": "user", "content": FORMAT_ERROR}]))
     assert fourth.tool_calls and fourth.provenance["cc_start"] == "rewound_with_message"
     assert "Done." not in json.dumps(stand_in.requests()[-1]["messages"])
+    earlier, last = ([(m["role"], json.dumps(b, sort_keys=True)) for m in _without_cache_marks(r["messages"])
+                      for b in (m["content"] if isinstance(m["content"], list) else [{"type": "text", "text": m["content"]}])]
+                     for r in stand_in.requests()[-2:])
+    # The label is true up to the agent's earlier message: every block before it is kept, and it gains a newline (as
+    # Claude Code joins two texts in a turn), so only it and the new message are written to the cache again.
+    assert last[:len(earlier) - 1] == earlier[:-1]
+    assert last[len(earlier) - 1] == ("user", json.dumps({"text": FORMAT_ERROR + "\n", "type": "text"}, sort_keys=True))
 
 
 
@@ -817,3 +830,124 @@ def test_an_at_mention_in_the_task_reads_nothing_and_adds_nothing(stand_in):
     (request,) = stand_in.requests()
     assert merged(plain(request)) == [{"role": "user", "content": [{"type": "text", "text": task}]}]
     assert "localhost" not in json.dumps(request) and "@-mentioned" not in json.dumps(request)
+
+
+def _note_date(request):
+    """The date in Claude Code's environment note ("Today's date is ..."), as the model sees it."""
+    import re
+    found = re.findall(r"Today's date is (\d{4}-\d{2}-\d{2})", json.dumps(request["messages"]))
+    return found[0] if found else None
+
+
+def _date_in(zone):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    return dt.datetime.now(ZoneInfo(zone)).date().isoformat()
+
+
+def _with_zone(monkeypatch, zone):
+    import taste.providers._claude_code as module
+    original = getattr(module.child_environment, "original", module.child_environment)
+
+    def zoned(*a, **k):
+        return {**original(*a, **k), "TZ": zone}
+    zoned.original = original
+    monkeypatch.setattr(module, "child_environment", zoned)
+    return original
+
+
+@local
+def test_the_environment_note_gives_the_date_on_the_childs_clock(stand_in, monkeypatch):
+    """Review of 29533da: the note's date follows the child's TZ, not the host's zone (this laptop's is US Eastern
+    with daylight saving, the machine's UTC). Etc/GMT-14 and Etc/GMT+12 are 26 hours apart: their dates always differ."""
+    provider = stand_in.provider([[tool_use("ls")]])
+    ask(provider, agent_messages([]))
+    assert _note_date(stand_in.requests(provider)[0]) == _date_in("Etc/GMT+5")
+    for zone in ("Etc/GMT-14", "Etc/GMT+12"):
+        _with_zone(monkeypatch, zone)
+        other = stand_in.provider([[tool_use("ls")]])
+        ask(other, agent_messages([]))
+        assert _note_date(stand_in.requests(other)[0]) == _date_in(zone), zone
+
+
+def _next_midnight(lead=90, now=None):
+    """The zone (of the tz database) whose next local midnight is the soonest at least ``lead`` seconds away."""
+    import datetime as dt
+    from zoneinfo import ZoneInfo, available_timezones
+    now = now or dt.datetime.now(dt.timezone.utc)
+    best = None
+    for name in sorted(available_timezones()):
+        if not name.startswith(("Etc/GMT", "Pacific/", "Asia/", "America/", "Australia/", "Atlantic/", "Indian/")):
+            continue
+        local = now.astimezone(ZoneInfo(name))
+        midnight = (local + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if (midnight.utcoffset() != local.utcoffset()) or "/" not in name:
+            continue  # a change of offset before midnight: not a clean test
+        wait = (midnight - local).total_seconds()
+        if wait >= lead and (best is None or wait < best[1]):
+            best = (name, wait)
+    return best
+
+
+midnight = pytest.mark.skipif(os.environ.get("TASTE_CC_MIDNIGHT") != "1",
+                              reason="opt-in, waits up to 30 minutes for a zone's midnight: TASTE_CC_MIDNIGHT=1")
+
+
+@local
+@midnight
+def test_a_midnight_on_another_clock_adds_nothing_and_one_on_the_childs_own_is_refused(stand_in, monkeypatch):
+    """Review of 29533da (adapted from its live midnight scenario): two episodes run across a zone's midnight. One has
+    the route's own clock (UTC-5), as a batch on a machine whose zone is the one crossing midnight: its next call carries
+    no date-change note and goes on. The other's child is set to the crossing zone: its next call carries "The date has
+    changed", and the check refuses it."""
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    zone, wait = _next_midnight()
+    assert wait < 1800, f"the next midnight ({zone}) is {wait:.0f} s away"
+    if dt.datetime.now(ZoneInfo("Etc/GMT+5")).date() != (dt.datetime.now(ZoneInfo("Etc/GMT+5"))
+                                                         + dt.timedelta(seconds=wait + 60)).date():
+        pytest.skip("the route's own midnight falls inside the wait")
+    deadline = time.time() + wait
+    route_clock = stand_in.provider([[tool_use("ls")], [tool_use("pwd")]])
+    first_route = ask(route_clock, agent_messages([]))
+    original = _with_zone(monkeypatch, zone)
+    crossing = stand_in.provider([[tool_use("ls")], [tool_use("pwd")]])
+    first_crossing = ask(crossing, agent_messages([]))
+    monkeypatch.setattr("taste.providers._claude_code.child_environment", original)
+    before = _note_date(stand_in.requests(crossing)[0])
+    assert before == dt.datetime.fromtimestamp(time.time(), ZoneInfo(zone)).date().isoformat()  # TZ honoured
+    assert time.time() < deadline - 5, "the first calls ran past the zone's midnight"
+    time.sleep(deadline - time.time() + 3)
+    second = ask(route_clock, agent_messages(reply_items(first_route) + [observation(first_route.tool_calls[0].id, "A")]))
+    assert second.provenance["cc_checked"] == "yes" and second.tool_calls
+    assert not any("date has changed" in json.dumps(r["messages"]) for r in stand_in.requests(route_clock))
+    with pytest.raises(ClaudeCodeError) as caught:
+        ask(crossing, agent_messages(reply_items(first_crossing) + [observation(first_crossing.tool_calls[0].id, "B")]))
+    assert caught.value.kind == "shape" and "date (changed)" in str(caught.value)
+    assert "date has changed" in json.dumps(stand_in.requests(crossing)[-1]["messages"])
+
+
+@local
+def test_after_the_rejection_a_second_dropped_reply_is_labelled_by_what_the_cache_keeps(stand_in):
+    """Review of 29533da, M1: keep going's rejection, then two replies with no call. Both rewinds move Claude Code's
+    environment note after the new message, so both break the cached prefix once and both carry that label; after a
+    plain step the second rewind keeps the prefix (test above) and keeps its own label."""
+    provider = stand_in.provider([[{"type": "text", "text": "The reviewer is wrong."}],
+                                  [{"type": "text", "text": "Still wrong."}], [tool_use("cat calc.py")]])
+    history = [native({"type": "function_call", "call_id": "toolu_s", "name": "bash",
+                       "arguments": json.dumps({"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}),
+                       "status": "completed"}),
+               observation("toolu_s", "A reviewer rejected the submission.")]
+    ask(provider, agent_messages(history))
+    history.append({"role": "user", "content": FORMAT_ERROR})
+    second = ask(provider, agent_messages(history))
+    history.append({"role": "user", "content": FORMAT_ERROR})
+    third = ask(provider, agent_messages(history))
+    assert [second.provenance["cc_start"], third.provenance["cc_start"]] == ["rewound_after_continue"] * 2
+    assert third.tool_calls and "wrong" not in json.dumps(stand_in.requests()[-1]["messages"])
+
+    def blocks(request):
+        return [(m["role"], json.dumps(b, sort_keys=True)) for m in _without_cache_marks(request["messages"])
+                for b in (m["content"] if isinstance(m["content"], list) else [{"type": "text", "text": m["content"]}])]
+    earlier, last = (blocks(r) for r in stand_in.requests()[-2:])
+    assert last[:len(earlier)] != earlier  # the label is true: this request does not extend the one before
