@@ -70,15 +70,26 @@ fi
 if [ -f "$SECRETS" ]; then
     check "$SECRETS is root-only (mode 600)" "chown root: and chmod 600 the file" \
         test "$(stat -c '%u %a' "$SECRETS")" = "0 600"
-    # One model route: Azure's two values, Amazon Bedrock's, or Anthropic's (Claude through its own API).
+    # One model route: Azure's two values, Amazon Bedrock's, Anthropic's (Claude through its own API), or Claude
+    # Code's (Claude through claude -p on a subscription; taste.providers._claude_code). Names only, never a value.
+    claude_code=
     if grep -q "^TASTE_BEDROCK_URL=." "$SECRETS"; then names="TASTE_BEDROCK_URL AWS_BEARER_TOKEN_BEDROCK"
+    elif grep -q "^TASTE_CLAUDE_CODE_URL=." "$SECRETS"; then names="TASTE_CLAUDE_CODE_URL CLAUDE_CODE_OAUTH_TOKEN"; claude_code=1
     elif grep -q "^TASTE_ANTHROPIC_URL=." "$SECRETS"; then names="TASTE_ANTHROPIC_URL ANTHROPIC_API_KEY"
     else names="AZURE_OPENAI_BASE_URL AZURE_OPENAI_API_KEY"; fi
     for name in $names; do
         check "$SECRETS sets $name" "add a line $name=... to the file" grep -q "^$name=." "$SECRETS"
     done
+    if [ -n "$claude_code" ]; then
+        # The route's address names the pinned Claude Code it runs; the worker's account must be able to run it.
+        version=$(sed -n 's#^TASTE_CLAUDE_CODE_URL=https://claude-code\.invalid/\([0-9][0-9.]*\)/\{0,1\}$#\1#p' "$SECRETS" | head -1)
+        check "the Claude Code route names a version" "set TASTE_CLAUDE_CODE_URL=https://claude-code.invalid/<version>/" \
+            test -n "$version"
+        check "$WORKER_USER can run Claude Code $version" "install it at /opt/claude-code/$version/claude, mode 755" \
+            runuser -u "$WORKER_USER" -- env HOME=/tmp "/opt/claude-code/$version/claude" --version
+    fi
 else
-    fail "$SECRETS exists" "create it with AZURE_OPENAI_BASE_URL and AZURE_OPENAI_API_KEY (or TASTE_BEDROCK_URL and AWS_BEARER_TOKEN_BEDROCK, or TASTE_ANTHROPIC_URL and ANTHROPIC_API_KEY), mode 600"
+    fail "$SECRETS exists" "create it with AZURE_OPENAI_BASE_URL and AZURE_OPENAI_API_KEY (or TASTE_BEDROCK_URL and AWS_BEARER_TOKEN_BEDROCK, or TASTE_ANTHROPIC_URL and ANTHROPIC_API_KEY, or TASTE_CLAUDE_CODE_URL and CLAUDE_CODE_OAUTH_TOKEN), mode 600"
 fi
 if [ -d "$TRIALS" ]; then
     check "$TRIALS is writable by root alone" "chown root: and chmod 755 the directory" \
