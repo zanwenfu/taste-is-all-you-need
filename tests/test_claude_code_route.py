@@ -192,11 +192,17 @@ def test_a_failure_is_typed_by_what_claude_code_said():
 def test_requests_the_route_cannot_carry_are_refused_before_anything_starts():
     provider = ClaudeCodeProvider(route=route(), binary="/nonexistent")
     base = dict(model=MODEL, system=[], max_tokens=16384, sampling=SamplingConfig(effort="low"), role="worker")
-    with pytest.raises(ProtocolFailure):  # two tools
+    # Refused typed, not transient: the hosted worker stops the run as the service's failure, never crashes.
+    with pytest.raises(ClaudeCodeError) as caught:  # two tools
         provider.complete(CompletionRequest(messages=[{"role": "user", "content": "x"}], tools=[BASH, BASH], **base))
-    with pytest.raises(ProtocolFailure):  # JSON mode
+    assert caught.value.kind == "protocol" and not caught.value.transient
+    with pytest.raises(ClaudeCodeError):  # JSON mode
         provider.complete(CompletionRequest(messages=[{"role": "user", "content": "x"}], tools=[BASH],
                                             **{**base, "sampling": SamplingConfig(effort="low", json_output=True)}))
+    with pytest.raises(ClaudeCodeError):  # results that answer no call
+        provider.complete(CompletionRequest(messages=[{"role": "user", "content": "x"},
+                                                      {"role": "assistant", "content": "y"},
+                                                      observation("nowhere", "z")], tools=[BASH], **base))
     assert provider._process is None
 
 
@@ -501,12 +507,16 @@ def test_a_reply_without_a_call_after_the_rejection_resumes_the_same_way(stand_i
 
 @local
 def test_a_first_step_format_error_keeps_two_text_blocks(stand_in):
-    provider = stand_in.provider([[{"type": "text", "text": "Hmm."}], [tool_use("ls")]])
+    provider = stand_in.provider([[{"type": "text", "text": "Hmm."}], [tool_use("ls")], [tool_use("pwd")]])
     first = ask(provider, agent_messages([]))
     second = ask(provider, agent_messages([{"role": "user", "content": FORMAT_ERROR}]))
     assert not first.tool_calls and second.tool_calls
     turns = merged(plain(stand_in.requests()[-1]))
     assert turns == [{"role": "user", "content": [{"type": "text", "text": TASK}, {"type": "text", "text": FORMAT_ERROR}]}]
+    # The process started from a typed message serves the next step too.
+    history = [{"role": "user", "content": FORMAT_ERROR}] + reply_items(second) + [observation(second.tool_calls[0].id, "A")]
+    third = ask(provider, agent_messages(history))
+    assert third.tool_calls[0].arguments == {"command": "pwd"} and third.provenance["cc_start"] == "continued"
 
 
 @local
@@ -534,8 +544,10 @@ def test_a_reply_cut_short_is_returned_and_claude_code_asks_nothing_more(stand_i
     """Review S3: on max_tokens Claude Code would ask the model to go on by itself; the process ends first."""
     provider = stand_in.provider([{"blocks": [{"type": "text", "text": "partial"}], "stop": "max_tokens"},
                                   [tool_use("never")]])
+    started = time.monotonic()
     first = ask(provider, agent_messages([]))
     assert first.stop_reason == "max_tokens" and not first.tool_calls and provider._process is None
+    assert time.monotonic() - started < 5  # not held by the request check
     assert len(wait_quiet(stand_in)) == 1
 
 

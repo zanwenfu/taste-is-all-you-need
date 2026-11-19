@@ -75,8 +75,12 @@ def serve(spec, stdin=sys.stdin):
                 answer = _ask_provider(spec["socket"], params.get("name"), params.get("arguments") or {})
             except OSError:
                 # The provider is gone: an error here would only make Claude Code ask the model again, a call nobody
-                # reads. The whole process group (claude and this server) ends instead.
-                os.killpg(os.getpgrp(), signal.SIGKILL)
+                # reads. Claude Code (this server's parent) ends instead, then its group and this server.
+                for end in (lambda: os.kill(os.getppid(), signal.SIGKILL), lambda: os.killpg(os.getpgrp(), signal.SIGKILL)):
+                    try:
+                        end()
+                    except OSError:
+                        pass
                 return
             if "text" in answer:
                 _send({"jsonrpc": "2.0", "id": ident, "result": {

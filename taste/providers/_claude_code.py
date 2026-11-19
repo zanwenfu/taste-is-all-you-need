@@ -430,6 +430,7 @@ class ClaudeCodeProvider:
         self._ended = False                                 # the last reply had no call: its turn ended
         self._offset = 0                                    # where this process's lines begin in the session file
         self._first_line = 0
+        self._parsed_session, self._parsed, self._read_to = None, [], 0
         self._replies = 0                                   # replies this process gave
         self._retries_before = 0
         self._shape: dict[str, str] = {}
@@ -473,6 +474,15 @@ class ClaudeCodeProvider:
     # ------------------------------------------------------------ the call
 
     def complete(self, request: CompletionRequest) -> Completion:
+        """One model call. A request this route cannot carry is refused typed (``protocol``, not transient): the
+        hosted worker then stops the run as the model service's failure, never as the agent's."""
+        try:
+            return self._complete(request)
+        except ProtocolFailure as failure:
+            self._forget()
+            raise ClaudeCodeError("protocol", str(failure), transient=False) from failure
+
+    def _complete(self, request: CompletionRequest) -> Completion:
         if type(request.max_tokens) is not int or request.max_tokens < 1:
             raise ProtocolFailure("max_tokens must be a positive integer")
         if request.sampling.json_output:
@@ -537,24 +547,27 @@ class ClaudeCodeProvider:
         }
         return replace(completion, provenance=provenance)
 
-    def _lines(self, whole=False):
-        """Claude Code's session file, line by line: all of it, or this process's lines (written after it started)."""
+    def _lines(self):
+        """Claude Code's session file, line by line, read on from where the last reading stopped (whole lines only)."""
         path = project_dir(self._ensure_home() / "config", self.cwd) / f"{self._session}.jsonl"
+        if self._parsed_session != self._session:
+            self._parsed_session, self._parsed, self._read_to = self._session, [], 0
         try:
             with path.open("rb") as handle:
-                handle.seek(0 if whole else self._offset)
-                raw = handle.read().decode("utf-8", errors="replace")
+                handle.seek(self._read_to)
+                raw = handle.read()
         except OSError:
-            return []
-        out = []
-        for line in raw.splitlines():
+            return self._parsed
+        complete = raw[: raw.rfind(b"\n") + 1]
+        self._read_to += len(complete)
+        for line in complete.decode("utf-8", errors="replace").splitlines():
             try:
                 found = json.loads(line)
             except ValueError:
                 continue
             if isinstance(found, dict):
-                out.append(found)
-        return out
+                self._parsed.append(found)
+        return self._parsed
 
     def _check_requests(self, system, tool, request, deployment):
         """What Claude Code sent, from its own record in the session file: each request of this process (its model,
@@ -562,15 +575,19 @@ class ClaudeCodeProvider:
         line and the agent's system prompt; the agent's one tool under its server's name, offered directly, with no
         tool search). Anything else ends the attempt: the agent would not be the study's. Returns how many requests
         the process made (more than its replies: calls the agent never saw)."""
-        # Claude Code writes its lines a moment after the reply's stream ends (about 0.08 s, measured).
+        # Claude Code writes its lines a moment after the reply's stream ends (about 0.08 s, measured); a process
+        # ended at a reply cut short writes none, and is not waited for.
         give_up = time.monotonic() + AUDIT_SECONDS
         while True:
-            lines = self._lines(whole=True)
+            lines = self._lines()
             mine = [line for line in lines[self._first_line:] if line.get("type") == "api-request"]
-            if len(mine) >= self._replies or time.monotonic() >= give_up:
+            shapes = {line.get("shapeHash"): line.get("shape") for line in lines
+                      if line.get("type") == "api-request-shape"}
+            ready = len(mine) >= self._replies and all(line.get("shapeHash") in shapes for line in mine)
+            stopped = self._process is not None and self._process.stopped_early
+            if ready or stopped or time.monotonic() >= give_up:
                 break
             time.sleep(0.02)
-        shapes = {line.get("shapeHash"): line.get("shape") for line in lines if line.get("type") == "api-request-shape"}
         problem = None
         if not mine and self._process is not None and self._process.stopped_early:
             # Ended as its stream showed a reply cut short, before writing its record: nothing to check here, and
@@ -771,7 +788,7 @@ class ClaudeCodeProvider:
             sock.unlink()
         path = project_dir(home / "config", self.cwd) / f"{self._session}.jsonl"
         self._offset = path.stat().st_size if path.exists() else 0
-        self._first_line = len(self._lines(whole=True)) if path.exists() else 0
+        self._first_line = len(self._lines()) if path.exists() else 0
         self._process = _Process(argv, env, self.cwd, prompt, str(sock))
         self._key = key
         self._replies, self._retries_before = 0, 0
