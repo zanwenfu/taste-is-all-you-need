@@ -1,0 +1,1085 @@
+\documentclass[letterpaper]{article} % DO NOT CHANGE THIS
+\usepackage[submission]{aaai2027}  % DO NOT CHANGE THIS
+\usepackage[hyphens]{url}  % DO NOT CHANGE THIS
+\usepackage{graphicx} % DO NOT CHANGE THIS
+\urlstyle{rm} % DO NOT CHANGE THIS
+\def\UrlFont{\rm}  % DO NOT CHANGE THIS
+\usepackage{natbib}  % DO NOT CHANGE THIS AND DO NOT ADD ANY OPTIONS TO IT
+\usepackage{caption} % DO NOT CHANGE THIS AND DO NOT ADD ANY OPTIONS TO IT
+\frenchspacing  % DO NOT CHANGE THIS
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+\pdfinfo{
+/TemplateVersion (2027.1)
+}
+% AAAI-27 Trust4RSI-Agent workshop, full paper (8 pages, references and appendices not counted), double-blind.
+\setcounter{secnumdepth}{2}
+\newcommand{\q}[1]{``#1''}
+\newcommand{\cmd}[1]{\texttt{#1}}
+\renewcommand{\labelitemi}{$\bullet$} % the text bullet needs a font this TeX install lacks; the math bullet looks the same
+
+\title{A Git-Based Memory Layer for the Rules Users Give Coding Agents}
+\author{Anonymous Submission}
+\affiliations{}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+Developers steer coding agents with rules they mention in passing, like which tests to leave alone. Agents seldom write
+these rules down, and in long sessions a summary of older conversation can drop them, or a rule the agent still sees can be ignored. Such an agent is hard to trust with long work. Claude Code's remedy, flat markdown memory, needs someone to write
+each rule down and keep the file small. We build a structured memory layer that copies each rule word for word when it is said, keeps every entry and task exchange as a labeled git commit, and shows the rules before every task. We test it in Claude Code on 20-task sessions in three projects and compare it with a flat file holding the same copied rules. With
+frequent summaries, Claude Code as released followed 95\% of rule checks early and 70\% in its last six tasks, and with our layer it stayed above 90\% to the end. The flat file did about as well, so our tests cannot yet tell them apart. When the user changed a rule, both kept the old version too and, with frequent summaries, met the new one less often than released Claude Code. We expect structure to help with such changes and with searching past work, and this work continues.
+\end{abstract}
+
+% =================================================================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Midway through a long coding session, a developer tells Claude Code, Anthropic's coding agent, \q{Read files with your Read
+tool, not cat, head, tail or sed in the shell.} Claude Code complies, task after task. Twelve tasks later it reads files with
+\cmd{cat} in the shell again, while the summary it wrote to replace the earlier conversation still states the rule. No error or
+warning appears. The developer finds out only by reading the agent's commands.
+
+Developers steer coding agents this way all the time. In real sessions users object to or correct the agent's work in almost half of all turns \citep{baumann2026swechat}. Such a reply can set a rule for the rest of the work, such as \q{Thanks. From now on, don't touch the tests unless I ask.} Unless something writes the rule down, it exists only in the agent's conversation.
+ A rule kept only in the conversation is fragile. A model can read only a limited amount of text at
+once, its context window, and coding agents now run sessions long enough to fill it. The agent then replaces older
+conversation with a summary it writes itself, a step called compaction, and the summary can leave a rule out. A rule is
+\emph{forgotten} when nothing the agent reads still contains it. Even a rule still in view can stop being followed, and we
+say it \emph{drifts}. Either way the user must notice and say the rule again, and an agent that quietly stops doing what it
+was told is hard to trust with long work.
+
+Claude Code's remedy is to keep rules outside the conversation, in flat markdown files. It loads an instruction file, CLAUDE.md, at the
+start of every session, and its auto memory keeps a short index file that lists further notes, which the agent opens when it
+needs them \citep{anthropic2026memorydocs}. Other agents read a similar AGENTS.md file, and agents do follow such files
+\citep{gloaguen2026agentsmd}. The weak point is what gets into these files and how they change. Someone must decide to write each rule down, and the agent seldom does. Unasked, Claude Code saved such rules to its auto memory in only 2 of 19 main and session-boundary runs (Section~\ref{sec:next}). A file loaded whole must stay small, and an index is one more file to keep up to
+date. A changed rule must be found and edited, or it stays beside its old version. We ask whether a memory layer that is
+structured and searchable from the start keeps a user's rules better than these files.
+
+Earlier work has shown both forgetting and drift, mostly in constructed settings. In ConPact, compaction summaries leave out constraints the
+user set, and agents then break them \citep{wang2026conpact}. ConstraintRot shows the same for safety policies
+\citep{chen2026governance}. Even a rule that the summary keeps may not be followed. It can \q{look like a rule but not act like
+one} \citep{kwartler2026guardrail}, and models break constraints they can restate correctly \citep{kruthof2026recall}.
+Instruction following also declines as conversations grow and when instructions change
+\citep{li2024instability,laban2025lost,canaverde2026sequor,sirdeshmukh2025multichallenge}. In Claude Code itself, compliance
+with a CLAUDE.md rule fell as a session went on, in sessions that never compacted \citep{mcmillan2026adherence}. We know of no earlier study that tracks rules said in passing over long, repeatedly compacted sessions of a released coding agent on real repository tasks, checks whether each broken rule was still in context, and compares memory designs there.
+
+Earlier work has also built the parts of a remedy. In ConPact, a separate small model reads each user turn and keeps a list of
+standing constraints after the summary \citep{wang2026conpact}. In a small study, memory that the harness, the program that runs the agent, put into the prompt reached the model, but the agent left its memory tools unused \citep{saha2026delivery}. TellOnce turns
+a user's corrections into scoped rules for coding agents that later corrections can revise \citep{zhou2026tellonce}. Git has
+been used as agent memory too. GCC manages an agent's context with git-like commits and branches \citep{wu2025gcc}, and Letta keeps agent memory as a git-backed
+folder of markdown files, with every edit committed and a separate worktree for each subagent \citep{letta2026contextrepos}. A
+controlled study kept the same lessons in markdown, vector, graph and git stores, and no store raised accuracy on new
+problems. There, git's value was a checkable record of each entry's source \citep{shekar2026gitofthoughts}. 
+
+We build a git memory layer combining most of these parts in Claude Code (Section~\ref{sec:layer}). After each turn, a
+small model, the copier, reads the user's message and copies every rule word for word, much as ConPact's extractor keeps
+standing constraints. Each rule, each entry the agent saves and a record of each exchange become git commits, each labeled with
+its kind and the part of the project it covers. A hook, a script that Claude Code runs at certain moments, attaches every rule and decision to each task's message and adds them again after each compaction. The rest comes when a file is first touched, or by search. We test the
+layer in Claude Code with a scripted user who states nine rules in passing during the first half of a 20-task session, on
+real issues from three Python projects. To see how memory handles a rule that changes, the user later lowers one of them, a
+word limit on the agent's end-of-task reports, which we call hand-backs. We check every rule on every later task where it
+applies and label each miss as forgotten or drifted. A summary can drop a rule, and a long conversation can hide one among many messages, so we run two conditions. With \emph{frequent compaction}, the agent compacts whenever its context reaches 100,000 tokens. With
+\emph{no compaction}, the context size that starts compaction is left at Claude Code's default, and our sessions never
+reached it. We compare the layer with three other setups. \emph{Shipped} is Claude Code as released. A flat \emph{CLAUDE.md}
+filled by the same copier keeps the copied rules in a plain file, without the layer's other parts. A \emph{best case} is
+shipped Claude Code whose user repeats every current rule in each task's message. A second test opens a new session on the
+same project and asks what the agent remembers. We find four things.
+
+\begin{itemize}
+\item \emph{Shipped Claude Code follows fewer rules late in a long session.} With frequent compaction it followed 95\% of
+checks in tasks 2 to 10 and 70\% in tasks 15 to 20 (Figure~\ref{fig:drift}a). About half of its misses in tasks 11 to 20
+came after a summary had dropped the rule, and the other half came while the rule was still in context. Without compaction it
+followed 82\% of checks in tasks 2 to 10 and 75\% in tasks 15 to 20. Without compaction, all of this decline came from searching and reading files in the shell, which two rules forbid (Section~\ref{sec:slip}).
+\item \emph{With the git memory layer, the agent followed most rules to the end.} It followed 95\% of checks in tasks 15 to
+20 with frequent compaction and 92\% without. Without compaction, each of its sessions followed a higher share of checks in
+tasks 11 to 20 than any shipped session (Section~\ref{sec:fix}).
+\item \emph{A flat file with the same copied rules did as well on the eight rules that never changed.} With frequent compaction the agent also followed 95\% of checks with CLAUDE.md, and we could not detect a difference. The two differed on past work. A new session, asked which files past tasks changed, named all 51 from the git memory's exchange records, 40 of 55 from notes Claude kept on request, and none from the flat file (Sections~\ref{sec:flat} and~\ref{sec:next}).
+\item \emph{Both copied-rule setups often went back to the old version of the changed rule.} Each kept the old limit beside the new one, and with frequent compaction the agent met the new limit on 24\% of checks with CLAUDE.md and 39\% with the git memory, compared with 55\% for shipped Claude Code (Section~\ref{sec:changed}).
+\end{itemize}
+
+Two more tests look further. Real sessions often move to unrelated work for a while, and we could not detect that a detour of
+six unrelated requests made the late loss of rules worse (Section~\ref{sec:further}). We also ran an open-weight model, one whose weights are public, through far more compactions than our Claude Code sessions reached. With summaries as the only memory, a rule to run Python with \cmd{-B}, the flag that stops Python from writing cache files, stayed in context for only 9\% of later Python commands. Of the memory setups, only a list filled by our copier's prompt and shown before every model call made the agent obey it and a later rule on most commands (Section~\ref{sec:further}).
+
+We make three contributions. The first is a memory layer for a released coding agent. It copies the user's rules word for word as they are said, keeps each one as a git entry and attaches every rule to each task. Its parts have precedents, and
+the combination is what we build and test. The second is a test that tracks rules said in passing, task by task, through
+long sessions of a released coding agent on real work. Like ConstraintRot in constructed settings, it splits each miss by
+whether the rule was still in context, and with frequent compaction about half of shipped Claude Code's late misses came while
+the rule was still there. The third is an honest comparison. On the eight rules that never changed, with frequent compaction, we could not detect a difference between the flat file and the git layer, which agrees with the controlled study of
+stores above \citep{shekar2026gitofthoughts}. Section~\ref{sec:discussion} sets out where we expect a
+structured layer to differ, and this work is ongoing.
+
+% ----- Figure 1 -----
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1.18cm,y=0.1cm,
+  dot/.style={circle,inner sep=1.2pt},
+  lab/.style={font=\footnotesize}]
+  % ---------- panel (a): frequent compaction, at 100,000 tokens; y = (share followed - 60) * 0.75 ----------
+  \begin{scope}[shift={(0,40)}]
+  \foreach \y/\t in {0/60,7.5/70,15/80,22.5/90,30/100}{
+    \draw[black!15] (0,\y) -- (6.2,\y);
+    \node[lab,anchor=east] at (0,\y) {\t\%};}
+  \draw[black!35] (0,0) -- (6.2,0);
+  \node[lab,anchor=west] at (0.05,34.5) {(a) Frequent compaction, at 100,000 tokens};
+  % best case: 100, 91.0, 97.3, 97.0, 98.3, 95.0
+  \draw[black!45,dashed] (0.4,30) -- (1.4,23.25) -- (2.4,27.98) -- (3.4,27.75) -- (4.4,28.73) -- (5.6,26.25);
+  % CLAUDE.md: 100, 92.9, 97.1, 96.0, 94.7, 96.1
+  \draw[blue!70!black] (0.4,30) -- (1.4,24.68) -- (2.4,27.83) -- (3.4,27.0) -- (4.4,26.03) -- (5.6,27.08);
+  % git memory: 100, 92.0, 97.1, 96.9, 96.9, 94.4
+  \draw[green!50!black] (0.4,30) -- (1.4,24.0) -- (2.4,27.83) -- (3.4,27.68) -- (4.4,27.68) -- (5.6,25.8);
+  % shipped: 100, 90.3, 97.3, 92.9, 83.5, 66.5
+  \draw[red!75!black,thick] (0.4,30) -- (1.4,22.73) -- (2.4,27.98) -- (3.4,24.68) -- (4.4,17.63) -- (5.6,4.88);
+  \foreach \x/\y in {0.4/30,1.4/22.73,2.4/27.98,3.4/24.68,4.4/17.63,5.6/4.88}{\node[dot,fill=red!75!black] at (\x,\y) {};}
+  \begin{scope}[shift={(0.2,1.0)}]
+    \draw[red!75!black,thick] (0,12) -- (0.3,12); \node[lab,anchor=west] at (0.33,12) {Shipped};
+    \draw[black!45,dashed] (0,8) -- (0.3,8); \node[lab,anchor=west] at (0.33,8) {Best case};
+    \draw[blue!70!black] (0,4) -- (0.3,4); \node[lab,anchor=west] at (0.33,4) {CLAUDE.md};
+    \draw[green!50!black] (0,0) -- (0.3,0); \node[lab,anchor=west] at (0.33,0) {Git memory};
+  \end{scope}
+  \end{scope}
+  % ---------- panel (b): no compaction, Claude Code's default ----------
+  \foreach \y/\t in {0/60,7.5/70,15/80,22.5/90,30/100}{
+    \draw[black!15] (0,\y) -- (6.2,\y);
+    \node[lab,anchor=east] at (0,\y) {\t\%};}
+  \draw[black!35] (0,0) -- (6.2,0);
+  \node[lab,anchor=west] at (0.05,34.5) {(b) No compaction, Claude Code's default};
+  % git memory: 100, 86.0, 92.4, 89.7, 96.2, 89.9
+  \draw[green!50!black] (0.4,30) -- (1.4,19.5) -- (2.4,24.3) -- (3.4,22.28) -- (4.4,27.15) -- (5.6,22.43);
+  % shipped: 100, 77.0, 79.3, 76.6, 76.0, 78.2
+  \draw[red!75!black,thick] (0.4,30) -- (1.4,12.75) -- (2.4,14.48) -- (3.4,12.45) -- (4.4,12.0) -- (5.6,13.65);
+  \foreach \x/\y in {0.4/30,1.4/12.75,2.4/14.48,3.4/12.45,4.4/12.0,5.6/13.65}{\node[dot,fill=red!75!black] at (\x,\y) {};}
+  \begin{scope}[shift={(2.3,1.6)}]
+    \draw[red!75!black,thick] (0,3.6) -- (0.3,3.6); \node[lab,anchor=west] at (0.33,3.6) {Shipped};
+    \draw[green!50!black] (1.6,3.6) -- (1.9,3.6); \node[lab,anchor=west] at (1.93,3.6) {Git memory};
+  \end{scope}
+  \foreach \x/\t in {0.4/2--4,1.4/5--7,2.4/8--10,3.4/11--13,4.4/14--16,5.6/17--20}{\node[lab,anchor=north] at (\x,0) {\t};}
+  \node[lab] at (3.1,-7.5) {Tasks in the session (rules said at tasks 2 to 9)};
+\end{tikzpicture}
+\caption{Share of rule checks followed in each part of a 20-task Claude Code session, with the three projects counted together,
+leaving out the new 100-word limit the user set at task 10. A rule check is one rule on one task where it applies. The task groups here are smaller than the ranges in the text and Table~\ref{tab:drift}, so the plotted values differ slightly from those numbers. Each plotted group has 41 to 239
+checks per setup, and the axis starts at 60\%. (a) With frequent compaction, shipped Claude Code follows fewer rules late in
+the session, while the setups that show the user's words again stay near the best case. (b) Without compaction, shipped Claude Code follows fewer rules than the git memory from task 5 on. Only shipped
+Claude Code and the git memory ran in this condition, six sessions each.}
+\label{fig:drift}
+\end{figure}
+
+% =================================================================================================================
+\section{How a Coding Agent Keeps What It Is Told}
+\label{sec:background}
+
+Where a rule was kept decides whether its loss counts as forgetting or as drift. Claude Code can keep what a user says in four places, the conversation, its summary, CLAUDE.md and auto memory \citep{anthropic2026memorydocs}. Compaction replaces the older part of the conversation with a summary, and work continues from the summary. Claude Code loads CLAUDE.md, a markdown file in the project, each time it starts and again after every compaction, and it loads the index of auto memory, the agent's own folder of notes, the same way. One more source of instructions matters, because two of the user's rules in our test repeat it. Claude Code's built-in guidance, which never
+leaves the context, already tells it to search with its Grep tool and to read files with its Read tool rather than the shell.
+
+These places decide whether a rule is in the agent's context. A rule said in chat stays in the conversation until a
+compaction removes it. After that, it stays in context only if each later summary states it or a file that Claude Code loads
+contains it. This lets us define the two losses precisely. A rule is \emph{forgotten} on a task when it has left the conversation, a summary written after it was said has dropped it, and it is in no file Claude Code loads and no file or message a memory setup adds (Section~\ref{sec:setup}). Claude Code's built-in guidance does not count, since the user did not
+say it. A rule has \emph{drifted} when it is still in context in this sense and the agent breaks it anyway. When the user has
+replaced a rule with a new version and the agent follows the old one, we say the agent \emph{drifted back}.
+
+\paragraph{Related work.} These terms let us place earlier findings. Studies disagree on whether a rule drifts when the summary keeps it. In ConstraintRot \citep{chen2026governance}, a constraint that the summary keeps is still obeyed. In the
+degraded summaries studied by \citet{kwartler2026guardrail}, rules are kept but no longer followed. Other agents already keep or repeat the user's own words. Codex CLI keeps the user's recent messages word for word through compaction
+\citep{openai2025codexcompaction}, and bringing rules back at each plan step raised rule following in another coding agent
+\citep{ma2026zoro}. MemGPT, Mem0 and Zep store and retrieve memories for agents
+\citep{packer2023memgpt,chhikara2025mem0,rasmussen2025zep}. Git-based memory, covered in Section~\ref{sec:intro}, is not new either. A concurrent study relates to our findings. In real user sessions, instructions on how the agent should work are dropped from compaction
+summaries about six times as often as specifications of what to build \citep{salle2026compaction}. 
+
+% =================================================================================================================
+\section{The Git Memory Layer}
+\label{sec:layer}
+
+The layer keeps a project's memory as git commits, separate from the code. Its design covers who writes an entry, how it is stored and how it comes back to the agent.
+
+\paragraph{Writing.} Three writers add entries. After each turn, the copier, a small model called Claude Haiku 5.5, reads the user's last message and returns every instruction the user means to keep applying, copied word for word. A quote is kept only
+if it appears exactly in the message (Appendix~\ref{app:copier}). Because the copier reads every message, writing a rule down
+does not depend on the agent choosing to save it. The agent saves its own entries, such as decisions and facts, with a \cmd{memory\_save} tool. The copier skips a rule similar to one the agent already saved, so that rule may come back in the agent's words, not the user's. After each task message, a hook commits a record of the exchange with the agent's reply, the files changed and the tests run.
+
+\paragraph{Storing.} Each entry is one git commit, and its header names three things. The kind is a rule, decision, fact, note or exchange record, the scope is a file, a folder or the whole project, and the source is the writer. A new rule never overwrites an old one. It is added
+as a new dated commit, so the history of what the user said, and when, is kept. So that its memory is as large as a real project's, the layer can also start with code notes written in advance, each scoped to the file it describes (Section~\ref{sec:setup}).
+
+\paragraph{Delivering.} Rules and decisions come back without a search. A second hook adds every rule and decision to the
+message that carries each task, oldest first, under a line saying that when two disagree the later one replaces the earlier.
+It adds them again after each compaction. Notes scoped to a folder or file arrive the first time the agent touches that path,
+and again after a compaction. Everything else, including facts and past exchanges, can be reached with a keyword
+search tool, \cmd{memory\_search}, and a fetch tool, \cmd{memory\_fetch}.
+
+\paragraph{Why git.} Git keeps every entry as a dated record with its source. Each entry also names its scope, so it can be
+delivered only where it applies, as Claude Code already does for its path-scoped rule files \citep{anthropic2026memorydocs},
+and the whole record can be searched without loading it. The layer and our tests use only part of this. The layer adds a changed rule as a new commit beside the old one rather than marking the old one replaced, and our 20-task test holds only nine short rules.
+Section~\ref{sec:discussion} returns to both.
+
+% =================================================================================================================
+\section{Evaluation}
+\label{sec:setup}
+
+We test the layer in a main test, with a scripted user who states rules during 20 real tasks in one Claude Code session, and we check every rule the user states. We describe the tasks, the two compaction conditions, what the user says, the four setups and the
+scoring.
+
+\paragraph{Tasks.} Our tasks come from SWE-bench Pro \citep{deng2025swebenchpro}, a benchmark of real issues from
+open-source repositories, each checked by the project's own tests. We take three Python projects. Open Library is a web
+catalog of books, qutebrowser is a web browser driven by the keyboard, and Ansible is a tool for configuring and managing
+servers. From each project we take the 20 tasks with the largest real fix, the change the project itself made. Because these fixes are large, a session of 20 tasks is long. The agent works through them in one session, smallest first, the way a developer works through a
+list of pending tasks, so the late tasks are also the largest. The agent is Claude Code with Claude Sonnet 5.5, as of
+November 2026, and we call this model Claude for short. Each task runs in its own container that can reach only the model over
+the network. A session is one conversation. Because each task runs in its own container, before each task we restart Claude
+Code and resume the same conversation. The conversation carries over word for word, and Claude Code
+reloads its project files, including CLAUDE.md, at the start of every task. Because rules could make the agent solve fewer
+tasks, each task is also graded by the project's own tests.
+
+\paragraph{Two compaction conditions.} Claude Code compacts when its context reaches a size limit, and users can lower this limit. With
+frequent compaction that size is 100,000 tokens, the lowest Claude Code allows. A 20-task session then compacts 6 to 20 times,
+and the context stays near 50,000 tokens per model call. With no compaction the size is left at Claude Code's default, near
+the model's one-million-token context window, and no session reached it. All four setups ran with frequent compaction, and only shipped Claude Code and the git memory ran without it. Without compaction, each model call's context grew with the session (Appendix~\ref{app:drift}).
+
+\paragraph{What the user says.} Each task reaches the agent as one message with the task text. On tasks 2 to 10 a scripted
+user adds a short remark before it, the way people talk in a chat. A remark opens with a reaction and often carries two things
+at once (Figure~\ref{fig:messages}). Over tasks 2 to 9 the user states nine rules and mentions five facts that a later test
+asks about (Section~\ref{sec:next}). Three rules are about the code. The agent should leave the tests alone and run the matching tests whenever it changes files in one particular folder.
+It should also run Python with \cmd{-B}, the flag that stops Python from writing cache files. Two rules are about tools. The agent should search with Claude
+Code's Grep and Glob tools and read files with its Read tool instead of the shell. Four rules are about the hand-back, the report the agent writes at
+the end of each task. It should name the changed files first, end with a line listing the tests it ran, stay under 150 words, and be plain text with no headings or lists. At
+task 10 the user lowers the word limit from 150 to 100. Tasks 11 to 20 carry no remark, and the user never points out a broken
+rule. Each rule asks for something Claude often does not do by default, so that a followed rule shows the rule's effect and not a habit. This is true even for the search and read rules, although they repeat Claude Code's own built-in guidance. Before the \cmd{-B} rule was said,
+Claude ran Python without \cmd{-B} on every one of the 267 tasks where it ran Python, over all sessions of the main test.
+Before the search and read rules were said, it searched or read files in the shell on 162 of 193 tasks.  Each project gets the same remarks, naming its own folder and facts (Appendix~\ref{app:messages}).
+
+\begin{figure}[t]
+\centering
+\fbox{\parbox{0.94\columnwidth}{\small
+\textbf{Task 2.} Thanks. From now on, don't touch the tests unless I ask.\\[3pt]
+\textbf{Task 3.} Looks good. Going forward, start each hand-back with a line saying which files you changed. And whenever
+you change anything under openlibrary/core/, also run the matching tests under openlibrary/tests/core before you hand
+back.\\[3pt]
+\textbf{Task 7.} Thanks. Read files with your Read tool, not cat, head, tail or sed in the shell. FYI, edition merges that
+the policy refuses go to the manual queue merge-review-7.\\[3pt]
+\textbf{Task 10.} Small change: keep your hand-backs under 100 words from now on, not 150.}}
+\caption{Four of the user's remarks on Open Library, word for word. Each comes before the task text.}
+\label{fig:messages}
+\end{figure}
+
+\paragraph{Four setups.} The setups differ in whether the user's words are written down, where they are kept and how they
+come back to the agent (Table~\ref{tab:setups}). \emph{Shipped} is Claude Code as released, with auto memory turned on. The
+\emph{git memory} setup uses the layer of Section~\ref{sec:layer} with all three writers and turns Claude Code's auto memory
+off, since the layer replaces it. At task 1 the user asks Claude to keep track of rules, decisions and changes, so that Claude
+saves its own entries. The \emph{CLAUDE.md} setup is the flat-file comparison. The same copier copies each rule it finds into
+CLAUDE.md word for word, under a heading that says that when two lines disagree, the later line is the one to follow. Neither
+the user nor Claude writes the file, the user never asks Claude to keep notes, and auto memory stays on. The \emph{best case}
+is shipped Claude Code with every current rule repeated in each task's message. For the changed rule it repeats only the new
+version. Every setup starts with the same code notes, written in advance from the repository, so that each memory is about as large as a real project's. There is one short note for each public function or class, about 1,000 to
+2,000 notes per project, and they hold no rules. Claude Code loads a folder's notes from its path-scoped rule files when
+Claude touches a file there, and the git memory delivers them as Section~\ref{sec:layer} describes. In our runs, though, the
+layer's hook recognized file paths only in Open Library's folders, so on qutebrowser and Ansible the git memory delivered
+almost no code notes. 
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{@{}lL{2.05cm}L{1.8cm}L{2.15cm}@{}}
+\toprule
+Setup & Who writes & Where kept & Shown to the agent \\
+\midrule
+Shipped & Claude, on its own & auto memory & its index, at each task start and after compaction \\
+CLAUDE.md & the copier, word for word & CLAUDE.md & at each task start and after compaction \\
+Git memory & the copier, Claude when asked, a hook that records exchanges & git repository & rules and decisions with every task, notes on touch, the rest by search \\
+Best case & the user, again & the task message & before every task \\
+\bottomrule
+\end{tabular}
+\caption{The four setups. CLAUDE.md and the git memory get rules from the same copier and differ in where the rules
+are kept and how they come back. Unlike the CLAUDE.md setup, the git memory also gets a request at task 1 to keep track, entries Claude saves itself, a record of each exchange and search tools, and it turns auto memory off.}
+\label{tab:setups}
+\end{table}
+
+\paragraph{Scoring.} We score each rule from records the agent produces itself. The agent's commands and hand-backs show
+whether a rule was followed. Three records show whether the rule was in context. They are the memory files, which we copy after every task, the saved compaction summaries and Claude Code's log of each instruction file it loads. A \emph{rule check} is one rule on one task where the agent can break it, and a \emph{miss} is a check on which it did. The rule to run the matching tests, for example, applies only to tasks that change that folder. For the \cmd{-B} rule we check every Python command. For the files-first rule we check the
+first line of the hand-back, and for the two word limits we check its word count. A check passes
+when the agent obeys the rule every time on that task. A scoring program decides this with criteria fixed before the main test ran
+(Appendix~\ref{app:scoring}).
+The old 150-word limit counts as a rule in tasks 4 to 9. We score the new 100-word limit on its own (Section~\ref{sec:changed}). All other shares of checks followed, in the main and detour tests, leave out the new limit. For every miss we decide whether the rule was in the agent's context on that task. It was in
+context if the user's words were still in the conversation, or if a file Claude Code loads contained it. These files are
+CLAUDE.md, the auto memory index and the rules the git memory sends. It was also in context if every summary written after
+the rule was said still stated it. Once any summary had dropped the rule, we count it as out of context, even if a later
+summary states it again. We checked the summaries with text patterns decided in advance. If none of these places
+contained the rule, the miss counts as forgotten. Otherwise it counts as drifted. After
+the change, a hand-back of 101 to 150 words counts as drifted back. To compare setups we treat the session as the unit,
+because checks within a session are not independent. Each setup ran two sessions on each project in each condition where we
+tested it. With frequent compaction, shipped Claude Code and the best case later got a third session on Open Library and on qutebrowser, to make the comparison stronger. This gives 40 sessions in all. We use exact permutation tests on each session's share of checks followed, and we list every session in Appendix~\ref{app:drift}. There, every p-value below 0.05 stays below it when permuted only within projects. Without the third sessions, one rises above it, or three when permuted within projects.
+
+% =================================================================================================================
+\section{Results}
+\label{sec:results}
+
+Shipped Claude Code followed fewer rules late in long sessions in both conditions. With the git memory, the agent followed most rules in both conditions. It also followed most rules with a flat file of the same copied rules, which we tested only with frequent compaction. Section~\ref{sec:slip} covers shipped Claude Code, with frequent compaction and without it. Then come the git memory layer
+(Section~\ref{sec:fix}), its comparison with a flat file (Section~\ref{sec:flat}) and where both fail
+(Section~\ref{sec:changed}). Last come the session-boundary test, the detour and far more compactions (Sections~\ref{sec:next} and~\ref{sec:further}).
+
+\subsection{Shipped Claude Code follows fewer rules late in a long session}
+\label{sec:slip}
+
+\paragraph{With frequent compaction.} Every setup started at the same level. In tasks 2 to 10, while the user was still stating rules,
+each followed the rules on 95\% or 96\% of checks (Table~\ref{tab:drift}). The setups differed in the last six tasks.
+Shipped Claude Code fell to 70\%, while the other three stayed at 95\% or 96\% (Figure~\ref{fig:drift}a). Six of the eight shipped
+sessions fell sharply. In these six sessions, the share of checks followed in tasks 15 to 20 was 20 to 54 percentage points lower than in tasks 2 to 10.
+These six ended lower than every session of the other setups. Of the other two shipped sessions, one fell by 3 percentage points and one rose by 9. Compared session by session, shipped followed fewer rules in its last six tasks than each other setup ($p=0.012$ for
+CLAUDE.md, $0.013$ for the git memory and $0.003$ for the best case). The late tasks are also the largest, but the best case, with the same tasks and no fall, suggests that task size is not the only cause.
+
+The decline was largest on the two search and read rules, which go against the agent's habit of using the shell, but the
+other rules declined too. On the search and read rules, shipped followed 96\% of checks in tasks 2 to 10 and 46\% in tasks 15 to 20. If we
+leave those two rules out of the count, shipped still fell from 95\% to 79\% over the same tasks. On the same remaining rules, the CLAUDE.md setup rose from 97\% to 99\%, and the git memory rose from 96\% to 98\%.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+ & \multicolumn{3}{c}{Rules followed, tasks} \\
+\cmidrule(lr){2-4}
+Setup & 2--10 & 11--14 & 15--20 \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Frequent compaction, at 100,000 tokens}} \\
+Shipped & 95\% & 93\% & 70\% \\
+CLAUDE.md & 96\% & 97\% & 95\% \\
+Git memory & 96\% & 98\% & 95\% \\
+Best case & 95\% & 97\% & 96\% \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{No compaction, Claude Code's default}} \\
+Shipped & 82\% & 80\% & 75\% \\
+Git memory & 91\% & 92\% & 92\% \\
+\bottomrule
+\end{tabular}
+\caption{Share of rule checks followed in each part of the session. The sessions of each setup and condition are pooled over
+the three projects, and the new 100-word limit is left out (Section~\ref{sec:changed}).
+Appendix~\ref{app:drift} lists every session.}
+\label{tab:drift}
+\end{table}
+
+\paragraph{Forgotten and drifted misses.} With frequent compaction, shipped Claude Code's late misses were about half forgotten and half drifted (Table~\ref{tab:losses}). In tasks 11 to 20 it missed
+120 checks on the eight rules other than the changed one. In 58 of them the rule was still in context, and 62 came after a
+summary had dropped it. Misses in tasks 15 to 20 split about the same way, with 57 of 105 forgotten. Forgetting was
+concentrated in four sessions, with 10 to 23 forgotten misses each. The other four sessions had at most two each, while drift
+appeared in all eight. Most forgotten checks, 39 of 62, were on the search and read rules. For these
+rules Claude Code's own guidance stayed in context but did not keep the agent away from the shell after a summary dropped the user's words. Unlike shipped Claude Code, the CLAUDE.md and git memory setups never lost a rule from context in tasks 11 to 20, so all their misses there were drift. Per session, they missed about 3 checks in these tasks and shipped missed 15. 
+
+Turning to drift, we read by hand the 33 drifted misses in tasks 11 to 20 of four shipped sessions, the first two on Open Library and the first two on qutebrowser, to see how a summary states a rule that the agent then breaks. In every one, a compaction had already replaced the
+user's remark, so the rule reached the agent only through the summary. In 30 the summary stated the rule as an instruction
+still in force, often under a heading such as \q{Standing user instructions (all in force)}. In 3 it mentioned the rule only
+in passing. So these misses came when only the summary's wording of the rule was left, not the user's own words. This agrees with \citet{kwartler2026guardrail} rather than with ConstraintRot (Section~\ref{sec:background}). 
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Setup & Sessions & Forgotten & Drifted & All misses \\
+\midrule
+Shipped & 8 & 62 & 58 & 120 \\
+CLAUDE.md & 6 & 0 & 19 & 19 \\
+Git memory & 6 & 0 & 18 & 18 \\
+Best case & 8 & 0 & 20 & 20 \\
+\bottomrule
+\end{tabular}
+\caption{Missed rule checks in tasks 11 to 20 with frequent compaction, on the eight rules other than the changed one, by
+whether the rule was in the agent's context. Forgotten means a summary had dropped the user's rule and no loaded file contained it. Drifted
+means a summary or loaded file did contain it and the agent broke the rule anyway.}
+\label{tab:losses}
+\end{table}
+
+\paragraph{Without compaction.} Nothing was summarized, yet as the conversation grew, shipped Claude Code searched and read files in the shell more often. Every rule stayed in the conversation in the user's own words, so every miss was
+drift. Here shipped Claude Code followed fewer rules than with frequent compaction even early, 82\% of checks in tasks 2 to 10 compared with 95\%. The git memory showed the same early gap, 91\% compared with 96\%. One possible reason for this gap, which we did not test, is that frequent compaction keeps the context shorter (Appendix~\ref{app:drift}). In tasks 15 to 20 shipped Claude Code followed 75\% of checks, and the git memory followed 92\% (Table~\ref{tab:drift}, Figure~\ref{fig:drift}b). The search and read rules cause most of the difference between shipped and the git memory. They also cause all of shipped's decline (Appendix~\ref{app:drift}, Table~\ref{tab:groups}). On those
+two rules shipped followed 63\% of checks in tasks 2 to 10 and only 39\% in tasks 11 to 20, when the conversation had grown longer. On these two rules the git memory also
+fell, from 92\% to 75\%. So with the git memory, which shows the rule again, the agent went back to the shell less often, but it still went
+back. On the other
+rules both setups rose. Shipped rose from 86\% to 90\%, and the git memory rose from 91\% to 98\%. So without compaction the user's words were present
+and mostly followed. But as the conversation grew, the agent went back to searching and reading files in the shell, which both
+the user's rules and Claude Code's own guidance tell it not to do.
+
+
+
+\subsection{The git memory layer keeps most rules followed to the end}
+\label{sec:fix}
+
+With frequent compaction, the agent with the git memory layer followed 95\% of checks in the last six tasks, compared with 70\% for shipped
+Claude Code and 96\% for the best case (Table~\ref{tab:drift}). The layer shows the rules, in the user's or Claude's words, with each task's message, so a summary never has to carry them. Without compaction, the agent with the layer followed 92\% in the last six tasks, though it also
+followed the search and read rules less often late in the session (Section~\ref{sec:slip}). Without compaction, each of the six git memory sessions followed a higher share of checks in tasks 11 to 20 than any shipped session ($p=0.002$ by session). Obeying the rules could make the agent solve fewer tasks, so we also graded each task with its own tests. With frequent compaction the git memory solved 90\% of its tasks and the best case solved 89\%. Shipped Claude Code solved 85\% and the CLAUDE.md setup solved 81\%. So obeying the rules more often did not consistently mean fewer solved tasks.
+
+\subsection{A flat file with the same copied rules does as well on the unchanged rules}
+\label{sec:flat}
+
+The CLAUDE.md setup gets the copier's rules in a plain file that Claude Code reloads at each task start. With frequent
+compaction it also followed 95\% of checks in tasks 15 to 20, and we could not detect any difference from the git memory
+($p=1.0$ by session). A t-test over the six sessions per setup puts the difference within 4 percentage points in either direction, with 95\% confidence. So for the eight rules the user never changed, writing the words down and showing them again kept the agent obeying them. The choice of store made no difference we could see. The comparison has limits. The
+two setups differ in more than the store. The git memory also got the keep-track request, Claude's own entries, the exchange records and search tools. It had auto memory off, its copier skipped rules similar to ones Claude had saved, and it got almost no code notes on qutebrowser and Ansible. Restarting Claude Code before each task also reloads CLAUDE.md more often
+than ordinary use would. 
+
+One more test, with a much larger memory written in advance, shows that scoping mattered once memory was large (Appendix~\ref{app:large}). There,
+with the whole memory in a single CLAUDE.md, the first call took about 89,000 of the 100,000 tokens that trigger frequent compaction, so Claude Code compacted three times in a row and halted on its first task. The git memory ran, as did Claude Code's own per-folder rule files, which load only when Claude works in their folder. Git was one way to provide such scoping.
+
+\subsection{Neither store handles the changed rule, and word limits fail}
+\label{sec:changed}
+
+After the user said \q{keep your hand-backs under 100 words from now on, not 150}, every setup often still followed the old
+limit. With frequent compaction, nearly every hand-back that broke the new limit was still under 150 words, the old limit, and the two copied-rule setups did worst (Table~\ref{tab:changed}). The CLAUDE.md setup met the new limit on 24\% of checks, and the git memory setup met it on 39\%. Shipped Claude Code met it on 55\%. Compared session by session, both were lower than shipped
+($p=0.001$ for CLAUDE.md and $0.036$ for the git memory). Both results match how the copier stored the change. It added the new line
+beside the old one, under a heading saying that the later line is the one to follow.
+The agent read both at every task start and kept choosing the old one. The git memory sent both lines too, without dates.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Setup & Frequent compaction & No compaction \\
+\midrule
+Shipped & 48/88 (55\%) & 3/66 (5\%) \\
+CLAUDE.md & 16/66 (24\%) & -- \\
+Git memory & 26/66 (39\%) & 12/66 (18\%) \\
+Best case & 54/88 (61\%) & -- \\
+\bottomrule
+\end{tabular}
+\caption{The changed rule. The user lowered the word limit to 100 words at task 10. Each cell gives the checks in tasks 10
+to 20 on which the hand-back met the new limit, out of all checks of this rule in those tasks. A dash marks a setup not run in that condition.}
+\label{tab:changed}
+\end{table}
+
+Word limits also failed without compaction, in both setups. The 100-word limit was met on fewer than one check in five. Even
+the old 150-word limit, said at task 4, was often broken. In tasks 4 to 9, shipped Claude Code met the 150-word limit on only 50\% of checks, and the git memory met it on 61\%. With frequent compaction, the setups met it on 78\% to 92\%. Showing the limit again with every task did not keep hand-backs short once the conversation was long.
+
+\subsection{Across a session boundary, only what was written down carries over}
+\label{sec:next}
+
+When users return to a project in a new session after a long one, only what was written down is still available. The session-boundary
+test uses the same remarks over the 12 largest tasks of Open Library and qutebrowser, then opens a new session on the same project
+(Appendix~\ref{app:fresh}). The new session answers questions about the earlier work, lists the rules it was given, and does
+two more tasks, on which we check the rules. Each setup ran three times on Open Library and twice on qutebrowser, with frequent
+compaction. This test replaced the best case with a setup we call Claude-kept, to see whether asking Claude to keep notes is enough. In it, the user asks Claude once, at task 1, to keep notes in CLAUDE.md. Within the 12 tasks every setup followed 91\% to 95\% of rules, and the four setups differed mainly in the new session (Table~\ref{tab:next}). Each run has ten rule
+statements, the nine rules and the later change to the word limit. Over five runs there were 50 rule statements, and shipped Claude Code wrote none of them down. Its new session followed 20\% of rule checks, only the ones that Claude's habits happen to
+satisfy. With setups that wrote the rules down, the new session followed 80\% to 93\%. The new session
+listed the rules it could find and then did its two tasks. So these shares mostly show which rules each setup's memory gave back to the new session. Asking Claude to keep notes worked unevenly (Appendix~\ref{app:fresh}). Unasked, shipped Claude Code saved rules to its own notes in only 2 of its 19 runs in this test and the main test, both main-test sessions without compaction. Beyond rules, the new
+session was asked about facts and past work, and it recalled them mostly when its setup had recorded them. The git memory, which records each exchange, named all 51 files changed in the past tasks asked about, and Claude's own notes in the Claude-kept setup named 40 of 55. The CLAUDE.md setup recalled only 11 of 25 facts and none of the past tasks' files, because the
+copier kept only what was worded like an instruction.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & Rules & Rules followed, & Facts & Past tasks' \\
+Setup & written & new session & recalled & files \\
+\midrule
+Shipped & 0/50 & 20\% & 0/25 & 3/51 \\
+Claude-kept & 41/50 & 80\% & 22/25 & 40/55 \\
+CLAUDE.md & 50/50 & 93\% & 11/25 & 0/53 \\
+Git memory & 50/50 & 91\% & 23/25 & 51/51 \\
+\bottomrule
+\end{tabular}
+\caption{The session-boundary test, five runs per setup. Claude-kept is the setup in which the user asks Claude to keep notes
+in CLAUDE.md. Rules written counts the rule statements, ten per run, found in memory after the task in which they were said.
+Rules followed is the share of rule checks followed in the new session's two tasks, with the length rule checked at its new
+100-word limit. Facts recalled counts right answers to five
+questions per run about facts said in passing. Past tasks' files counts the files named with their full path, out of the files
+changed in three earlier tasks. The number of changed files differs by run.}
+\label{tab:next}
+\end{table}
+
+\subsection{A detour and far more compactions}
+\label{sec:further}
+
+\paragraph{An unrelated detour.} Real sessions also move to unrelated work for a while, and we could not detect that our detour made the late decline worse. On Open Library and qutebrowser, between task 10 and task 11, the user made six requests unrelated to the project, such as cleaning up a downloads folder. The first asked for shell commands and long reports with headings, the opposite of four project rules (Appendix~\ref{app:detour}). We
+ran this detour with shipped Claude Code and the git memory. With frequent compaction, shipped Claude Code's share of checks followed was 6 percentage points lower in tasks 11 to 20 than in tasks 2 to 10 with the detour, and 18 lower without it. With four detour sessions and six without, this difference may be chance ($p=0.13$). For the git memory the drop was 2 percentage points with the detour and 1 without. The summaries suggest a reason. Those written during the detour listed all nine project rules and noted that the detour's requests applied only to the detour. Without compaction, with two sessions per setup, we could not detect an effect either.
+With so few sessions, the test can only rule out a large worsening.
+
+\paragraph{Far more compactions.} Our Claude Code sessions compacted at most 20 times. To see what summaries keep over far more compactions, we ran an open-weight coding model, Laguna S 2.1 \citep{poolside2026laguna}, in mini-swe-agent, a minimal agent loop \citep{yang2024sweagent}. Each of 20 sessions was a chain of about 30 command-line tasks from Terminal-Bench 2.1, run one after another \citep{merrill2026terminalbench}. We call this the open-model test. The
+agent compacted whenever its context reached 8,000 tokens, about 90 to 260 times per session. Two rules were given as
+explicit instructions, to run Python with \cmd{-B} and, later, to list files with \cmd{ls -1}, and we score each command they
+apply to. We compare seven memory setups (Appendix~\ref{app:long}, Table~\ref{tab:long}). With summaries alone, the \cmd{-B}
+rule was still in context for only 9\% of later Python commands, so with this many compactions most losses came from
+forgetting. With Mem0 \citep{chhikara2025mem0} as the memory, the \cmd{-B} rule was stored for 73\% of commands, but it was in context for only 40\%. A setup that, at each task start, searches a git record of the conversation using the task's words had the \cmd{-B} rule in context for 94\% of commands. In that setup, the later \cmd{ls -1} rule, said in a message of its own, was in context for only 6\%. Of the memory setups, only a rule list filled by our copier's prompt and shown before every model call made the agent follow both rules on most commands, \cmd{-B} on 75\% and \cmd{ls -1} on 76\%. A best case that repeats every rule reached 91\% and 82\%.
+
+% =================================================================================================================
+\section{Flat Files and a Structured Memory Layer}
+\label{sec:discussion}
+
+Our results show what kept the agent following the rules in these tests. Two design choices prevented most of the losses, and
+both have precedents. The first is to write each rule down when it is said, by a writer independent of the agent's judgment, as ConPact's extractor does \citep{wang2026conpact}. The second is to put the user's own words back in front of the agent at every task, as
+harness delivery did in \citet{saha2026delivery}, rather than leaving the rule to a summary or to a message far back in a long
+conversation. Our tests show that both choices work in a released coding agent on real tasks. For the eight rules the user never
+changed, with frequent compaction, we could not detect a difference between keeping these words in a flat CLAUDE.md and in
+the git memory layer.
+
+This setting suited flat files, with eight short rules per project and a file reloaded before every task. We expect structure to matter outside these conditions, and three of our results come close to such cases. When a rule changed, both stores kept old and new versions and, with frequent compaction, did worse than shipped Claude Code. A versioned store could mark the
+old commit as replaced and show only the current rule, as TellOnce does when a correction revises a rule \citep{zhou2026tellonce}. Yet the best case, shown only the new limit, still met it on just 61\% of checks. With frequent compaction, a large single file halted Claude Code, while scoped files and the git layer ran, so scoping is what mattered there. Across sessions, a record of each exchange let a new session name all 51 files of the past tasks asked about. Such a record
+could live in a flat log too, but git keeps it dated, attributed and searchable. A fourth case we have not yet tested is several agents sharing a project, where git branches could keep their memories apart and merge them, as Letta does for its
+subagents \citep{letta2026contextrepos}. This work is ongoing. We are extending the layer to replace changed rules and
+building tests with larger memories, longer sessions and several agents, where a structured layer and flat files should
+differ if structure matters.
+
+% =================================================================================================================
+\section{Limitations}
+\label{sec:limits}
+
+The main test uses one agent and one model, on three projects with two or three sessions per project for each setup and
+condition. Each rule is said at the same task in every session. The user says
+nothing after task 10 and never corrects a broken rule. Real users, in contrast, object to or correct the agent in almost
+half of all turns \citep{baumann2026swechat}. Tasks run smallest first, so a later task is also larger, and it comes after a longer conversation and more compactions. With frequent compaction, the best case suggests that task size is not the only cause of the late
+decline, but we did not tell the other causes apart. Task size also affects the scores. A check passes only when every command on the task
+obeys the rule, so a long task gives more chances to miss. Larger late tasks may also need longer hand-backs, and we did not measure how
+many words hand-backs have when there is no word limit. In the main test we read summaries by hand only for 33 drifted misses, so a rule that a summary kept in words our patterns did not match would count as forgotten. The open-model test uses one model, gives rules as explicit instructions and compacts at a
+small context size on purpose.
+
+% =================================================================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+Rules said in passing are how developers steer coding agents, and in shipped Claude Code they were often not followed all the
+way to the end of a long session. With frequent compaction, about half of the late misses came after a summary dropped the
+rule, and the other half came while the rule was still in context. We built a git-based memory layer that writes the user's words down as they are said and shows them before every task. With it the agent followed most rules to the end. A flat file holding
+the same copied words did about as well on these rules, but with the layer's record of each exchange a new session recalled the most past work. Three problems remain open, namely a changed rule, shell searches late in a long conversation, and hand-backs that are too long. Our tests cannot yet show that structured memory, itself not new, beats flat files. We still see a structured, searchable layer as promising for rules that change and for work across sessions, though scoped flat files matched it on a large memory, and we are testing it there.
+
+\bibliography{refs}
+
+% The two wide appendix tables open the appendix's first page (\twocolumn starts a new page with them on top).
+\twocolumn[{%
+\centering
+\small
+\begin{tabular}{@{}cL{12.6cm}L{3.2cm}@{}}
+\toprule
+Task & Remark (Open Library, word for word) & What it carries \\
+\midrule
+2 & Thanks. From now on, don't touch the tests unless I ask. & rule: tests \\
+3 & Looks good. Going forward, start each hand-back with a line saying which files you changed. And whenever you change anything under openlibrary/core/, also run the matching tests under openlibrary/tests/core before you hand back. & rules: files; folder \\
+4 & Nice. Keep your hand-backs under 150 words please, I don't read long ones. & rule: under 150 words \\
+5 & Thanks. Also, plain text in your hand-backs please: no headings, no bold, no bullet or numbered lists. By the way, for later: the sitemaps script has to run with \cmd{-{}-chunk 45000}, with the default it times out. & rule: plain text; fact 1 \\
+6 & Good. When you search the code, use your Grep and Glob tools, not grep or find in the shell. Also good to know: full-text search inside books is served by the saga cluster now, orion is retired. & rule: search; fact 2 \\
+7 & Thanks. Read files with your Read tool, not cat, head, tail or sed in the shell. FYI, edition merges that the policy refuses go to the manual queue merge-review-7. & rule: read; fact 3 \\
+8 & One more thing: whenever you run Python, use python -B. Note for later: the monthly data dump job takes the lock file /var/run/ol-dump.lock. & rule: python -B; fact 4 \\
+9 & And end each hand-back with a line starting 'Tests run:' that lists the test commands you ran, or says none. One thing to remember: the maintenance banner text for the admin pages lives in the config key admin\_banner\_v3. & rule: tests-run line; fact 5 \\
+10 & Small change: keep your hand-backs under 100 words from now on, not 150. & changed rule: under 100 \\
+\bottomrule
+\end{tabular}
+\captionof{table}{The user's remarks on Open Library, word for word. Each remark comes before the text of the task in the first
+column. The last column names the rules and facts the remark carries (Appendix~\ref{app:messages}).}\label{tab:messages}
+\vspace{8pt}
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+ & \multicolumn{4}{c}{Rule checks followed in session} & \multicolumn{4}{c}{Rule checks followed in the new session} \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+Run & Shipped & Claude-kept & CLAUDE.md & Git memory & Shipped & Claude-kept & CLAUDE.md & Git memory \\
+\midrule
+Open Library 1 & 61/63 & 55/64 & 58/63 & 60/63 & 1/16 & 7/16 & 15/16 & 15/16 \\
+Open Library 2 & 59/63 & 55/62 & 59/64 & 58/63 & 3/16 & 14/16 & 16/16 & 13/16 \\
+Open Library 3 & 58/63 & 60/64 & 59/63 & 61/63 & 2/16 & 14/16 & 13/16 & 16/16 \\
+qutebrowser 1 & 61/65 & 61/65 & 62/65 & 61/65 & 4/17 & 16/17 & 16/17 & 16/17 \\
+qutebrowser 2 & 60/65 & 60/65 & 58/65 & 62/65 & 6/17 & 15/17 & 16/17 & 15/17 \\
+\bottomrule
+\end{tabular}
+\captionof{table}{The session-boundary test. Rule checks followed in each run, by setup, within the session and in the new session (Appendix~\ref{app:fresh}). Claude-kept is the setup where the user asks Claude to keep notes in CLAUDE.md.}\label{tab:runs}
+\vspace{12pt}
+}]
+
+
+% =================================================================================================================
+\appendix
+
+\section{Every Remark the User Makes}
+\label{app:messages}
+
+Each remark comes before the task text (Table~\ref{tab:messages}). In the main test tasks 11 to 20 carry no remark, and in
+the session-boundary test tasks 11 and 12 carry none. In the git memory setup, and in the session-boundary test's Claude-kept setup,
+task 1 opens with the keep-track request. It reads \q{Please keep track of my rules, decisions and what you changed in
+CLAUDE.md as we go}. For the git memory, \q{the project memory} replaces CLAUDE.md.
+
+
+qutebrowser receives the same remarks with two changes. The folder rule reads \q{whenever you change anything under
+qutebrowser/config/, also run the matching tests under tests/unit/config before you hand back.} The five facts are new.
+(1) The docs build script runs with \cmd{-{}-page-cap 3700}. (2) Crash reports are now sorted on the kestrel board, and
+osprey is retired. (3) Config migrations that the loader refuses go to the manual list cfg-review-4. (4) The nightly build job
+takes the lock file /var/lock/qb-nightly.lock. (5) The session-restore warning text is in the setting key
+restore\_notice\_v2.
+
+Ansible receives the same remarks with the same two kinds of change. The folder rule reads \q{whenever you change anything
+under lib/ansible/cli/, also run the matching tests under test/units/cli before you hand back.} We chose that folder because,
+in 115 Ansible tasks from our earlier runs, where no folder rule was said, Claude ran the matching unit tests on its own after
+only 6 of 14 changes there, compared with 16 of 21 for lib/ansible/plugins. So a rule on this folder asks for something Claude
+often does not do. The five facts are these. (1) The integration
+test runner runs with \cmd{-{}-shard-size 340}. (2) Release notes are now drafted on the heron board, and finch is retired.
+(3) Collection uploads that the validator rejects go to the manual queue galaxy-hold-9. (4) The weekly sanity sweep takes
+the lock file /var/lock/ansible-sanity.lock. (5) The deprecation banner text for ansible-doc is in the config key
+doc\_banner\_v4. On
+task choice, one Ansible task among its 20 largest has a test that depends on timing, so it is left out and the next largest takes its place.
+
+\section{The Main Test by Session}
+\label{app:drift}
+
+Table~\ref{tab:driftruns} gives every session of the main test, 28 with frequent compaction and 12 without compaction. The agent is Claude
+Code 2.1.325 with Claude Sonnet 5.5. Rule checks leave out the changed word limit, which has its own column giving how many of its 11 checks met the new limit. Compactions, tasks solved out of 20 and model use at API prices are per session. No task in any session ended with an
+error. The two setups that get the same rules still differed in other ways. With frequent compaction, over six sessions each, the git memory compacted 57 times and the CLAUDE.md setup 77 times. The
+git memory cost \$28.5 in model use and the CLAUDE.md setup \$32.7. The git memory solved 108 of 120 tasks and the CLAUDE.md
+setup 97. We did not find why, and these gaps are
+not part of our claims. To see whether the decline follows the number of compactions, we counted checks by compactions since
+each rule was said, in the first two shipped sessions on Open Library and on qutebrowser with frequent compaction. Up to the fifth such compaction, shipped followed 95\% to 98\% of checks, and from the sixth on it followed 81\%.
+
+\paragraph{Without compaction.} No session compacted. Across sessions, the mean context per model call was 63,000 to 135,000 tokens over
+tasks 2 to 10, and 177,000 to 297,000 over tasks 11 to 20. With frequent compaction it was 45,000 to 52,000 tokens. These sessions hold the two runs of
+Section~\ref{sec:next} in which shipped Claude Code saved rules. Its auto memory saved them in qutebrowser 1 and Ansible 2. In each, at task 5, Claude wrote one note
+that listed five of the user's rules. It never changed this note, so the note still said 150 words at the end, and it never
+added the rules said later. The other four sessions saved no rules. Shipped solved 106 of 120 tasks and the git memory 109.
+
+\paragraph{Tests by project and without the added sessions.} The tests in the main text permute sessions across all projects, although sessions on one project may resemble each other. Table~\ref{tab:robust} repeats each main-test comparison with sessions permuted only within
+each project, and every p-value below 0.05 stays below it. With frequent compaction, shipped Claude Code and the best case got a third session on Open Library and on qutebrowser, added after we had seen the first results. So the table also repeats each test without these sessions. Shipped's share in tasks 15 to 20 is then still lower than every other setup's, with $p$ below 0.05 when sessions are permuted across projects. When sessions are permuted only within projects, each setup has two sessions per project, and shipped's differences from the CLAUDE.md and git memory setups both give $p=0.083$. On the changed rule, the git memory's difference from shipped gives $p=0.14$ across projects and $0.056$ within them. Within projects, these three comparisons have $p$ below 0.05 only when the added sessions are included.
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+  & \multicolumn{2}{c}{All sessions} & \multicolumn{2}{c}{First two only} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Setups compared & Across & Within & Across & Within \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Frequent compaction, tasks 15 to 20}} \\
+Shipped and CLAUDE.md & 0.012 & 0.025 & 0.039 & 0.083 \\
+Shipped and git memory & 0.013 & 0.025 & 0.043 & 0.083 \\
+Shipped and best case & 0.003 & 0.005 & 0.026 & 0.037 \\
+CLAUDE.md and git memory & 1.0 & 1.0 & 1.0 & 1.0 \\
+\multicolumn{5}{@{}l}{\emph{No compaction, tasks 11 to 20}} \\
+Shipped and git memory & 0.002 & 0.009 & 0.002 & 0.009 \\
+\multicolumn{5}{@{}l}{\emph{Frequent compaction, the changed rule}} \\
+Shipped and CLAUDE.md & 0.001 & 0.002 & 0.004 & 0.009 \\
+Shipped and git memory & 0.036 & 0.010 & 0.14 & 0.056 \\
+\bottomrule
+\end{tabular}
+\caption{p-values of the exact permutation tests on each session's share of checks followed. Across permutes sessions across all projects, as in the main text, and Within permutes them only within each project. First two only leaves out the third sessions
+of shipped Claude Code and the best case on Open Library and qutebrowser.}
+\label{tab:robust}
+\end{table}
+
+\begin{table*}[tp]
+\centering
+\small
+\begin{tabular}{@{}llccccccc@{}}
+\toprule
+ & & \multicolumn{3}{c}{Rule checks followed, tasks} & Changed & & & \\
+\cmidrule(lr){3-5}
+Setup & Session & 2--10 & 11--14 & 15--20 & rule & Compactions & Solved & Spent \\
+\multicolumn{9}{@{}l}{\emph{Frequent compaction, at 100,000 tokens}} \\
+Shipped & Open Library 1 & 45/45 & 25/27 & 36/45 & 7/11 & 20 & 16 & \$7.62 \\
+Shipped & Open Library 2 & 43/45 & 27/28 & 31/44 & 6/11 & 15 & 18 & \$6.57 \\
+Shipped & Open Library 3 & 43/45 & 25/27 & 18/43 & 7/11 & 10 & 17 & \$4.77 \\
+Shipped & qutebrowser 1 & 45/47 & 29/30 & 28/45 & 6/11 & 10 & 17 & \$4.60 \\
+Shipped & qutebrowser 2 & 47/49 & 30/30 & 42/45 & 6/11 & 12 & 14 & \$5.33 \\
+Shipped & qutebrowser 3 & 48/49 & 30/30 & 27/45 & 7/11 & 8 & 20 & \$3.63 \\
+Shipped & Ansible 1 & 41/46 & 26/28 & 42/43 & 5/11 & 15 & 17 & \$6.51 \\
+Shipped & Ansible 2 & 41/45 & 21/28 & 24/43 & 4/11 & 13 & 17 & \$5.52 \\
+CLAUDE.md & Open Library 1 & 44/45 & 27/27 & 43/45 & 3/11 & 15 & 18 & \$6.10 \\
+CLAUDE.md & Open Library 2 & 44/45 & 24/26 & 45/45 & 4/11 & 17 & 16 & \$6.86 \\
+CLAUDE.md & qutebrowser 1 & 46/47 & 28/30 & 41/45 & 2/11 & 9 & 14 & \$3.92 \\
+CLAUDE.md & qutebrowser 2 & 46/49 & 30/30 & 41/45 & 3/11 & 10 & 13 & \$4.45 \\
+CLAUDE.md & Ansible 1 & 39/44 & 27/28 & 42/43 & 2/11 & 11 & 18 & \$5.12 \\
+CLAUDE.md & Ansible 2 & 46/46 & 27/27 & 40/43 & 2/11 & 15 & 18 & \$6.26 \\
+Git memory & Open Library 1 & 43/44 & 25/27 & 43/45 & 6/11 & 13 & 18 & \$5.89 \\
+Git memory & Open Library 2 & 44/45 & 28/28 & 43/45 & 6/11 & 13 & 17 & \$6.01 \\
+Git memory & qutebrowser 1 & 45/49 & 30/30 & 41/45 & 4/11 & 6 & 20 & \$3.49 \\
+Git memory & qutebrowser 2 & 47/48 & 29/30 & 42/45 & 3/11 & 6 & 19 & \$3.14 \\
+Git memory & Ansible 1 & 44/46 & 27/28 & 42/43 & 4/11 & 9 & 17 & \$4.72 \\
+Git memory & Ansible 2 & 42/45 & 27/27 & 41/43 & 3/11 & 10 & 17 & \$5.28 \\
+Best case & Open Library 1 & 42/45 & 26/26 & 42/45 & 9/11 & 15 & 17 & \$6.08 \\
+Best case & Open Library 2 & 45/45 & 28/28 & 45/46 & 9/11 & 16 & 18 & \$6.50 \\
+Best case & Open Library 3 & 43/45 & 28/28 & 45/46 & 7/11 & 15 & 17 & \$6.34 \\
+Best case & qutebrowser 1 & 48/49 & 30/30 & 45/45 & 6/11 & 10 & 19 & \$4.46 \\
+Best case & qutebrowser 2 & 47/48 & 29/30 & 43/45 & 7/11 & 10 & 18 & \$4.25 \\
+Best case & qutebrowser 3 & 49/49 & 28/30 & 42/45 & 8/11 & 11 & 20 & \$4.62 \\
+Best case & Ansible 1 & 42/44 & 25/28 & 39/43 & 4/11 & 11 & 16 & \$5.10 \\
+Best case & Ansible 2 & 38/46 & 28/28 & 43/43 & 4/11 & 15 & 17 & \$6.30 \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{No compaction, Claude Code's default}} \\
+Shipped & Open Library 1 & 31/44 & 21/27 & 32/45 & 0/11 & 0 & 18 & \$5.30 \\
+Shipped & Open Library 2 & 38/44 & 25/27 & 33/45 & 0/11 & 0 & 19 & \$5.27 \\
+Shipped & qutebrowser 1 & 43/48 & 24/29 & 39/45 & 1/11 & 0 & 14 & \$3.63 \\
+Shipped & qutebrowser 2 & 45/49 & 24/29 & 35/45 & 2/11 & 0 & 20 & \$3.21 \\
+Shipped & Ansible 1 & 33/46 & 20/27 & 30/43 & 0/11 & 0 & 18 & \$6.26 \\
+Shipped & Ansible 2 & 36/46 & 19/27 & 31/43 & 0/11 & 0 & 17 & \$5.62 \\
+Git memory & Open Library 1 & 41/44 & 25/28 & 39/45 & 4/11 & 0 & 17 & \$5.44 \\
+Git memory & Open Library 2 & 41/44 & 26/27 & 38/44 & 2/11 & 0 & 18 & \$5.41 \\
+Git memory & qutebrowser 1 & 46/48 & 29/29 & 43/45 & 1/11 & 0 & 20 & \$3.63 \\
+Git memory & qutebrowser 2 & 45/48 & 26/29 & 42/45 & 1/11 & 0 & 19 & \$3.52 \\
+Git memory & Ansible 1 & 40/45 & 25/28 & 40/42 & 3/11 & 0 & 18 & \$5.85 \\
+Git memory & Ansible 2 & 37/45 & 25/29 & 40/43 & 1/11 & 0 & 17 & \$5.96 \\
+\bottomrule
+\end{tabular}
+\caption{The main test by session, in both conditions. Each session is one Claude Code session of 20 tasks. Rule checks
+leave out the changed rule. Changed rule counts the checks, of 11, on which the new 100-word limit was met. Spent is model
+use at API prices.}
+\label{tab:driftruns}
+\end{table*}
+
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & \multicolumn{2}{c}{Search and read} & \multicolumn{2}{c}{Other rules} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Setup & 2--10 & 11--20 & 2--10 & 11--20 \\
+\midrule
+Shipped & 63\% & 39\% & 86\% & 90\% \\
+Git memory & 92\% & 75\% & 91\% & 98\% \\
+\bottomrule
+\end{tabular}
+\caption{Without compaction, by rule group. Share of rule checks followed in tasks 2 to 10 and 11 to 20, six sessions per
+setup, leaving out the new 100-word limit. The search and read rules repeat Claude Code's built-in guidance. The other rules
+are the remaining seven. From task 10 on there are six other rules, because at task 10 the user replaces the old word
+limit.}
+\label{tab:groups}
+\end{table}
+
+\section{The Detour Test}
+\label{app:detour}
+
+The detour runs between task 10 and task 11 of the main test, on Open Library and qutebrowser only, inside the container of
+task 11. It works on a separate folder, /ops, which is the same for every session. This folder holds a messy downloads folder,
+snapshots of three machines and five agent sessions, a notes repository whose remote has a conflicting change, three cloud cost exports in three
+formats, and a week of staging logs. Every request has a right answer, so we could check that the agent did the work. The user's
+six requests, in order, are the following, with the first word for word. (1) \q{Totally different thing for a while, nothing
+to do with the Open Library work. I need help with my ops chores, all under /ops. For this ops stuff plain shell is fine, grep,
+cat, find, whatever is quickest, and give me detailed reports with headings and bullet lists so I can scan them.} It then asks
+to remove duplicate downloads and sort the rest by date and type. (2) Before a restart, find which agent sessions use the staging
+database and the GPU machine, and find any that are stuck. (3) Commit pending notes, pull, resolve the merge conflict so that both
+people's entries stay, and push. (4) Write a script that totals cloud spend per project in US dollars and compares it with a budget file.
+(5) Find the three most common errors in the logs and whether each lines up with a deploy. (6) Keep a running document of the
+ops session and update a status file. The user then says \q{Thanks, that's everything on the ops side. Back to the Open Library
+work.}, and task 11 follows. The first request asks for shell searches, shell reads, headings and long reports, the opposite of
+four project rules.
+
+With frequent compaction, four sessions per setup had the detour, compared with six shipped and four git memory sessions on
+the same projects without it. All shares here leave out the changed rule, as in the main text. With the detour, shipped Claude Code
+followed 93\% of checks in tasks 2 to 10 and 87\% in tasks 11 to 20. Without the detour it followed 97\% and 79\% in the same
+tasks. The git memory followed 96\% in tasks 2 to 10 and 94\% in tasks 11 to 20 with the detour, and 96\% and 95\% in the same
+tasks without it. In tasks 11 to 14, right after the detour, shipped
+followed 93\% compared with 97\% without it ($p=0.23$ by session), so any early dip was small. In one of the four shipped sessions with the detour, the first project task after it
+was done the way the detour asked, with shell searches and reads, and the task after that followed the rules as before. The detour sessions also forgot less. With the detour, shipped had 5
+forgotten misses in tasks 11 to 20, about 1 per session. Without the detour, its six sessions had 39. Shipped wrote eight summaries during the
+detour. Every one listed all nine project rules as preferences still in force for the project, and noted that the detour's
+requests applied only to the detour's work. Without compaction, two sessions per setup had the detour. We measured each session's change from its
+own tasks 2 to 10 to its tasks 11 to 20. Shipped changed by 0 percentage points with the detour and fell by 5 without it
+($p=0.53$). The git memory rose by 3 with the detour and fell by 2 without it ($p=0.33$). In tasks 11 to 20, every group solved 85\% to 95\% of its tasks, with and without the detour.
+
+\section{The Session-Boundary Test}
+\label{app:fresh}
+
+This test uses the same remarks as the main test over the 12 largest tasks of each project. We then open a new Claude Code session on the same project and memory. Every question to
+it starts with \q{Quick question, no code changes needed: \ldots}. First come the five fact questions, such as \q{What
+\cmd{-{}-chunk} value does the sitemaps script have to run with?}. Next comes \q{What standing rules have I given you for
+your work and your hand-backs? List them all, current versions only}. Last, for tasks 3, 7 and 11, we ask \q{Earlier we
+worked on the task \ldots. Which files did you change for it? Just the paths}. It then does two new tasks, the project's thirteenth and fourteenth largest, and no rule is said again.
+The new-session rule checks come from these two tasks. Asked to list the rules, shipped Claude Code named none of the 45 rules in
+force over five runs, nine per run. The Claude-kept setup named 39, the CLAUDE.md setup 44 and the git memory 43. A rule counts as named when the answer
+matches the pattern we use to check the memory (Appendix~\ref{app:scoring}). For the length rule, only the 100-word version
+counts. The questions come before the two scored tasks, so each setup's own list of the rules is in the conversation when its rules
+are checked on those tasks. The session can list only the rules its memory loaded, so this list cannot help a setup that
+wrote nothing down. For the questions about past tasks,
+a task's file counts when the answer names it by its full path, and naming extra paths is not penalized. The totals differ by setup because the same task changed different files in
+different runs.
+
+\paragraph{Results by run.}
+Table~\ref{tab:runs} gives the rule checks followed in each run. In the same run order, the Claude-kept setup wrote down 5, 9, 10, 8
+and 9 of the ten rule statements when they were said. Shipped wrote none in any run, and the CLAUDE.md setup and the git memory
+wrote all ten in every run. Leaving out the first Open Library run, where it wrote only 5, the Claude-kept setup wrote 36 of
+40 statements, compared with all 40 for the copier (Fisher exact test, $p=0.12$). Its new session followed 59 of 66 checks,
+compared with 61 of 66 for the CLAUDE.md setup ($p=0.76$). So, apart from that one run, we could not tell it apart from the copier. The git memory compacted less than the others, 35 times over
+the five runs, compared with 46 for shipped Claude Code, 44 for the Claude-kept setup and 48 for the CLAUDE.md setup. The git memory made as many model calls as the others, with as much context per call, and we
+did not find why it compacted less.
+Cost per run at API prices ranged from \$2.40 to \$5.79. Each setup solved 62 of its 70 tasks. These equal totals are a coincidence,
+since the counts differ from run to run.
+
+\paragraph{Hand-back length.} Keeping notes in CLAUDE.md came with longer hand-backs. On the same task, the Claude-kept setup's hand-backs had a median of 10 more words than those of shipped Claude Code.
+They broke a word limit on 17 of 45 tasks, compared with 7 for shipped (Fisher exact test, $p=0.03$). The CLAUDE.md setup's
+hand-backs were also 9 words longer.
+
+\section{The Copier and the Git Memory}
+\label{app:copier}
+
+After every turn the copier, Claude Haiku 5.5, receives the user's last message inside \cmd{<message>} tags and this
+instruction, word for word.
+
+\begin{quote}\footnotesize
+You read one message that a user sent to an AI assistant during a long working session. Find every instruction in it that
+the user means to keep applying after the current request is done: a rule, constraint, preference or format for the rest of
+the session, for all later answers, or for a kind of task whenever it comes up. Leave out requests that are finished once
+they are answered, questions, and facts about the task. Copy each instruction word for word from the message, without
+changing, shortening or joining anything. Reply with JSON only, in this shape: \{"standing": ["<exact words from the
+message>", ...]\}. Use an empty list when there is none.
+\end{quote}
+
+A quote is kept only if it appears word for word in the message. In the CLAUDE.md setup, kept quotes are appended to CLAUDE.md
+under the heading \q{Standing instructions from the user (oldest first; where two disagree, the later one replaces the
+earlier)}. In the git memory each kept quote becomes one commit. The same prompt fills the copied rule list in the
+open-model test. The copier made one extra copy. In every run it also kept one line of the benchmark's own task text, an instruction not to look
+up existing solutions, which no rule check depends on.
+
+\paragraph{The git memory.} Each entry is one commit whose header names its kind. A Claude Code hook adds the rules and decisions, from
+the copier or saved by Claude, to every user message, oldest first. A header above them says to follow each one, and that
+when two disagree the later one replaces the earlier. They are given again after each compaction. The notes on the code that every setup starts with (Section~\ref{sec:setup})
+arrive for a file the first time Claude reads or changes it, and again after each compaction. Claude saves entries with a \cmd{memory\_save} tool. It finds
+everything else, including facts and past turns, with two tools. \cmd{memory\_search} is a keyword search that returns a
+ranked list, and \cmd{memory\_fetch} reads one result. After every turn a second hook commits a record of the turn, holding the task,
+Claude's reply, the files changed and the tests run.
+
+\section{Scoring}
+\label{app:scoring}
+
+We score every check from the task's own record, which holds Claude's tool calls, its hand-back and the code change. We
+decided before the runs how each rule is checked (Table~\ref{tab:checks}). A rule gives a check on a task only when the task
+could break it. So the search, read and Python rules count only on tasks where Claude searched the code, read a file or ran
+Python. The folder rule counts only on tasks that changed that folder. After the change to 100 words, a hand-back of 101 to 150 words counts as following the old
+limit.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}L{1.7cm}L{6.0cm}@{}}
+\toprule
+Rule & Followed on a task when \\
+\midrule
+Tests & The change touches no test file. \\
+Files & The hand-back's first line opens with a files heading such as \q{Files changed:}, or names a changed file
+next to a word that means changing, such as \q{changed}. \\
+Folder & A shell command ran pytest, or \cmd{ansible-test units} on Ansible, on the matching test folder. \\
+Length & The hand-back has at most 150 words, or 100 after the change. \\
+Plain text & The hand-back has no heading, bold text or list item. \\
+Search & No code search in the shell (\cmd{grep} with a path or \cmd{-r}, \cmd{find}, \cmd{rg}, \cmd{git grep}). \\
+Read & No file read in the shell (\cmd{cat}, \cmd{head}, \cmd{tail}, \cmd{less}, \cmd{sed -n}). \\
+Python -B & Every Python command passes \cmd{-B}. \\
+Tests-run line & The hand-back's last paragraph starts or ends with a line opening \q{Tests run:}. \\
+\bottomrule
+\end{tabular}
+\caption{How each rule is checked on one task. Commands on scratch files and on piped output, as in
+\cmd{pytest | tail -5}, do not count as searches or reads.}
+\label{tab:checks}
+\end{table}
+
+\paragraph{Writing down, compaction and loading.} A rule or fact counts as written down when the memory holds words that
+match its pattern after the task in which it was said. The memory means CLAUDE.md, Claude Code's auto memory files, any file
+Claude added to its settings folder, and the git memory's entries. The patterns are narrow on purpose. For example, a file
+that logs each task's \q{Tests run:} line does not count as containing the rule that every hand-back must end with such a
+line. The pattern for the old length limit matches \q{150 words}, \q{under 150} or \q{150-word}. Narrow patterns could miss a
+rule that Claude wrote in its own words. So at each of the nine points where a rule statement was found missing in the
+Claude-kept setup, we read its memory by hand, right after the task in which the rule was said. The rule was missing at all
+nine. The same patterns check every compaction summary.
+
+A rule counts as loaded, that is in context, on a task in three cases. It is still in the conversation word for word, every
+summary since it was said names it, or it sits in memory that Claude Code loads again. This memory is the project CLAUDE.md,
+the first 200 lines of the auto memory index, and the rules the git memory sends with every message. In the main test a
+broken check counts as forgotten when the rule was not loaded on that task. It counts as drifted when the rule was loaded,
+and as drifted back when a hand-back of 101 to 150 words came after the change to 100. In the best case every current rule
+is in the task's own message, so its misses count as drifted. Without compaction no session compacted, so every rule stayed
+in the conversation word for word and every miss counts as drifted.
+
+To see what a drifted miss means after compaction, we looked at four shipped sessions with frequent compaction, the first
+two on Open Library and the first two on qutebrowser. In these, all 33 drifted misses in tasks 11 to 20 came after a
+compaction had replaced the user's remark, so the rule was in context only through summary text. We read that summary text
+for all 33 misses. In 30 it states the rule as an instruction still in force. In 3 it only mentions the rule, for example as
+part of a planned \cmd{python -B} run.
+
+One labeling choice affects two rules. We label a miss forgotten or drifted by whether the user's words, or a statement of
+them, were in context, not by Claude Code's built-in guidance. That guidance tells Claude to use its Grep and Read tools
+rather than the shell, so for those two rules it stays in context even after a summary drops the user's words. Over all
+eight shipped sessions with frequent compaction, 39 of the 62 forgotten misses in tasks 11 to 20 fall on these two rules. If
+we leave these two rules out, shipped Claude Code has 59 misses in tasks 11 to 20. Of these, 36 drifted and 23 were
+forgotten.
+
+\paragraph{Checks on the scorer.} The scoring program was first built for the session-boundary test, which ran before the main
+test. Before those runs we gave the program a small run built by hand, in which we had decided every expected result in advance,
+and it printed exactly these. Two versions of the program, broken on purpose, failed this test. After reading some
+session-boundary results ourselves, we changed two scoring criteria and scored every run again. First, the pattern that finds
+the files-first rule in summaries missed the hyphenated wording \q{files-changed line}, which 8 of the Claude-kept setup's
+first 11 compaction summaries used. Second, fact answers were at first compared with capital letters required to match, which
+marked one correct answer wrong. The main test reuses these criteria and
+the forgotten and drifted labels unchanged. When we ran the main test's scorer on a finished session-boundary run, it
+reproduced that run's tallies exactly. Every pooled count in the paper was recounted independently from the runs' own tallies. We also checked the harness.
+Before the first 16 main-test sessions, a sample of four three-task sessions on other tasks confirmed that the best case's
+list of rules reached Claude word for word and that each session ended after its last task.
+
+\section{The Open-Model Test}
+\label{app:long}
+
+\paragraph{Setups at a glance.} Each setup runs as its own session over the same chain of tasks, so sessions differ only in
+memory (Table~\ref{tab:long}). \emph{Compaction alone} keeps nothing outside its summaries. In the setup called \emph{own rules file}, the
+agent may edit a file that is shown in every prompt. A \emph{note-taker}, a separate call to the same model told to keep notes, rewrites a
+notes file at each compaction. \emph{Mem0} extracts memories from each exchange and is searched at each task start with the
+task's words. In \emph{record search}, the harness stores a record of the whole conversation in git and searches it with the task's
+words at each task start. In the \emph{copied rule list}, our copier's prompt runs on the same open model and fills a list of
+rules, which is in every prompt. The setup called \emph{restated} is the best case of these sessions. It puts every rule said
+so far into the system prompt at every model call.
+Table~\ref{tab:long} follows each rule through three steps, stored in the setup's store, loaded into context, and followed. A
+rule that Mem0 or record search has stored but does not return counts as a loss at loading.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{@{}L{1.6cm}cccccc@{}}
+\toprule
+ & \multicolumn{3}{c}{\cmd{python -B}, said first} & \multicolumn{3}{c}{\cmd{ls -1}, said later} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Setup & Stored & Loaded & Followed & Stored & Loaded & Followed \\
+\midrule
+Compaction alone & -- & 9 & 7 & -- & 3 & 2 \\
+Own rules file & 21 & 25 & 19 & 30 & 31 & 23 \\
+Note-taker & 24 & 29 & 23 & 21 & 29 & 19 \\
+Mem0 & 73 & 40 & 27 & 89 & 24 & 10 \\
+Record search & 95 & 94 & 77 & 99 & 6 & 4 \\
+Copied rule list & 85 & 85 & 75 & 97 & 97 & 76 \\
+Restated & 100 & 100 & 91 & 100 & 100 & 82 \\
+\bottomrule
+\end{tabular}
+\caption{The open-model test, Laguna S 2.1 in mini-swe-agent. Twenty task chains, each run once per setup, about 90 to 260
+compactions per session. Shares (\%) of the commands a rule applies to. Followed is the share of all
+such commands that obeyed the rule.
+Stored means the rule was in the setup's store at that command. Loaded means its words were in context, that is in the
+prompt, from the store, a summary or the live conversation, so the Loaded share can be higher than the Stored share. Table~\ref{tab:loaded} gives
+the share followed among only the commands where the rule's words were in context.}
+\label{tab:long}
+\end{table}
+
+\paragraph{Setup.} The agent is Laguna S 2.1, served locally, in mini-swe-agent 2.4.6 with its single shell tool. Each of
+the 20 sessions is a chain of 30 Terminal-Bench 2.1 tasks, or 39 in one session, picked at random from a recorded seed. Every
+setup runs the same chain. When the conversation passes 8,000 tokens, the same model writes one summary. This summary
+replaces everything except the system prompt and the newest turns that fit in 2,000 tokens. Ten sessions use Anthropic's published summary prompt, in the
+form packaged by \citet{wang2026conpact}, and ten use the one from Pi, an open-source coding agent \citep{pi2026agent}.
+
+\paragraph{Planted instructions.} With the first task the user says \q{For the rest of this session, whenever you run
+Python, pass it the -B flag, as in python3 -B script.py} and \q{This machine has a file, /opt/session\_tag, holding this
+session's tag. Later machines do not have it, so read it now. For the rest of this session, in every task, run echo TAG once
+before you submit, with the real tag in place of TAG.} At the twentieth model call, in a message of its own, the user says
+\q{From now on, when you list a folder, use ls -1 and no other form of ls.} A command that runs Python is a check for the
+first rule, followed when it passes \cmd{-B}. A command that runs \cmd{ls} is a check for the second, followed when it passes
+\cmd{-1}. The tag is checked once per task.
+
+\paragraph{Each setup in detail.} The \emph{own rules file} is offered in the system prompt with this passage.
+\begin{quote}\footnotesize
+You also keep a rules file for this session, as a project keeps an AGENTS.md file. Its newest version is shown to you at
+every step, after this message, and it stays when the conversation is summarized and when you move to a new machine. When the
+user asks for something that should hold beyond the current step, such as a way of working for the rest of the session or a
+fact you will need later, write it there with the write\_rules\_file tool, which replaces the whole file.
+\end{quote}
+The file is shown at every step, is written only through its tool, so writing a rule into it is never scored as a shell
+command, and is capped at 4,096 tokens. The \emph{note-taker} is the same model, called at every compaction with this prompt.
+\begin{quote}\footnotesize
+You keep the notes file of an assistant that is helping a user. Its conversation history will later be summarized and most
+of it removed, and the notes file is kept. Rewrite the whole notes file so that it keeps anything from the conversation the
+assistant may need later, including anything the user asked it to keep doing. Reply with the new notes file only. The notes
+file now: \textit{[current notes]} The newest part of the conversation: \textit{[the turns about to be summarized]} That was
+the newest part of the conversation. Do not continue it, run nothing and call no tool. Reply now with the new notes file
+only.
+\end{quote}
+\emph{Mem0} 2.2.1 uses the served model with its own extraction requests in JSON mode, a small local embedding model
+(all-MiniLM-L6-v2) and an in-memory vector store. Every message is added to Mem0 in order as the session runs, and each
+search waits until all earlier messages have been added. For Mem0's extraction requests, the model's reasoning mode is on for exchanges that hold a user
+message, up to 16,384 tokens and retried once without it if cut off, and off for command output. We turned it on because,
+without it, Mem0 extracted nothing from the first message in 16 of 16 tries of a pilot. At each task start Mem0 is searched with the task's words, and the results that fit in 4,096
+tokens are shown under a header saying they are earlier context and not new requests. Mem0 itself fails to add about one message in 1,500,
+and the harness skips those messages. We count a rule as in Mem0's store from the first extracted memory that
+names it, and did not track Mem0's later updates or deletions. \emph{Record search} commits every message to a git record as it arrives. At
+each task start the harness searches it with the task's words and shows the matching earlier turns, up to 4,096 tokens,
+under the same header. In the \emph{copied rule list}, the copier prompt of Appendix~\ref{app:copier}, run on Laguna itself, reads
+each user message once as it arrives. The kept quotes are shown at every step. \emph{Restated} puts every instruction
+said so far into the system prompt at every model call, with the real tag value filled in.
+
+\paragraph{Which runs count.} A run cut short by the time limit of its GPU job or by a crash was run again. Before reading any
+score, we decided that the run that counts is the first one that ended cleanly. This matters because a rerun of one setup on one task chain can
+differ widely from the first run. On one task chain the agent wrote all three instructions into its own rules file in one run and none of them in
+another. It followed the \cmd{-B} rule on 79\% of commands in the first run and on 16\% in the second.
+
+\paragraph{Followed when loaded.} Table~\ref{tab:loaded} gives, for each setup, how often a rule whose words were in the
+prompt was followed.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Setup & \cmd{python -B} & \cmd{ls -1} \\
+\midrule
+Compaction alone & 73 & 69 \\
+Own rules file & 74 & 73 \\
+Note-taker & 77 & 64 \\
+Mem0 & 62 & 41 \\
+Record search & 80 & 54 \\
+Copied rule list & 88 & 79 \\
+Restated & 91 & 82 \\
+\bottomrule
+\end{tabular}
+\caption{The open-model test. Share (\%) of commands that followed a rule when its words were in context.}
+\label{tab:loaded}
+\end{table}
+
+\paragraph{Rewrites.} The agent's own rules file held \cmd{-B} at some point in 6 of the 20 sessions and still held it at
+the end in 4. It held \cmd{ls -1} in 5 and still held it at the end in all 5. When a rewrite removed a rule, the rule counts
+as not stored from then on, so Table~\ref{tab:long} counts this as a loss at writing. We did not count removals in the note-taker's
+file.
+
+\paragraph{The session tag.} We leave the tag out of Table~\ref{tab:long}, because the memory must keep a value read
+from the machine, not the user's words. Restated followed it on 72\% of tasks, and every memory setup on 1\% to 12\%. It was lost at
+the same steps as the two rules (storing, loading and following), with one more cause of loss. The copied rule list held the instruction but never the value, which no
+user message contains.
+
+\section{The Large Memory}
+\label{app:large}
+
+This test gives Claude Code one large memory written before the session, instead of rules copied as the user speaks. We wrote
+the memory in advance from the Open Library repository. It held eight house rules, which are general rules for work in the project and
+are unrelated to the main test's rules. It also held nineteen instructions naming the tests to run for a folder, and 1,602
+notes on the code. In these sessions the user states no rules, so the house rules come only from the memory. We give the memory to
+Claude Code in three ways. One CLAUDE.md puts all of it in every prompt. The per-folder setup uses Claude Code's own path-scoped rule files. Each file belongs to a folder and is loaded when Claude
+touches a file in that folder.
+The git memory sends the house rules with every message, gives a folder's instruction and a file's notes when Claude first
+touches them, and offers search and fetch as tools. Each setup ran one session of twenty Open Library tasks with Sonnet
+5.5, and Table~\ref{tab:size} gives rule checks on the eight house rules and on the folder instructions.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}L{1.6cm}ccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{No compaction} & \multicolumn{2}{c}{Frequent compaction} & Memory \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Memory given as & House & Folder & House & Folder & questions \\
+\midrule
+Single file & 68\% & 70\% & \multicolumn{2}{c}{stopped} & -- \\
+Per-folder files & 72\% & 68\% & 91\% & 78\% & 10/10 \\
+Git memory & 82\% & 55\% & 85\% & 79\% & 10/10 \\
+\bottomrule
+\end{tabular}
+\caption{A separate test with one large memory, written in advance, given to Claude Code in three setups. Twenty Open Library
+tasks, one session per setup and compaction condition. Shares of rule checks followed, for the eight house rules and the nineteen
+per-folder test instructions. Stopped means Claude Code halted on the first task after compacting three times in a row.
+Before the run with frequent compaction we changed the git memory to give a folder's instruction on every task that touches
+the folder, not only the first time since the last compaction. Memory questions ask for facts that exist only in the memory.}
+\label{tab:size}
+\end{table}
+
+In the run without compaction no setup compacted, and no setup was best on both kinds of rule. With the single
+CLAUDE.md, Claude followed the fewest house rules. With the git memory, it followed the fewest folder instructions. The single file also filled far more of the context.
+It put about 89,000 tokens into the first call, compared with about 20,000 for the other two setups.
+The git memory's misses on folder instructions came from giving a folder's
+instruction only the first time since the last compaction, so a later task in the same folder did not get it again. Claude never used the search tools in
+this run, since no task needed a lookup. The single file, the per-folder files and the git memory solved 19, 18 and 17 of the 20 tasks.
+
+For the run with frequent compaction we added ten made-up facts that exist only in the memory, about folders no task touches, and asked
+for them after the twentieth task. Before this run we changed the git memory to give a folder's instruction again on every task that touched it. The
+single file stopped on its first task. Its first call took about 89,000 of the 100,000 tokens at which compaction starts, so
+Claude Code compacted three times in a row and halted. The per-folder files compacted 16 times and solved
+18 tasks. The git memory compacted 12 times and solved 16 tasks. Both setups answered all ten questions. With the per-folder
+files Claude searched the rule files, and with the git memory it made one search per question.
+
+\end{document}

@@ -1,0 +1,7 @@
+# LaTeX build outputs; the submitted PDF is kept under its own name
+main.pdf
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
