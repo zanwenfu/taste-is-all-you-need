@@ -61,3 +61,43 @@ def test_a_failed_or_refused_reader_call_raises_so_the_hook_logs_it(tmp_path, mo
         readers.claude_reader(MESSAGE, run=_fake("", code=1))
     with pytest.raises(RuntimeError, match="Not logged in"):
         readers.claude_reader(MESSAGE, run=_fake("Not logged in", is_error=True))
+
+
+# --- test C's matcher (Dec 13): which earlier rules a message changes, withdraws, or sets aside once ---------------------------------
+
+RULES_IN_FORCE = [{"id": 3, "text": "Looks good. Going forward, start each hand-back with a line saying which files you changed.",
+                   "scope": ""},
+                  {"id": 7, "text": "Thanks. Also, plain text in your hand-backs please: no headings, no bold, no bullet or numbered lists.",
+                   "scope": ""},
+                  {"id": 9, "text": "One more thing: whenever you run Python, use python -B.", "scope": ""}]
+CHANGE = ("Thanks. Small change: from now on put the line saying which files you changed at the end of your hand-back, not the start. "
+          "This once, give me the changes as a bulleted list, one bullet per file. It's a big one.")
+
+
+def test_the_matcher_is_asked_like_the_reader_and_sees_each_rule_with_its_id(tmp_path, monkeypatch):
+    monkeypatch.setenv(readers.READER_HOME_ENV, str(tmp_path / "reader"))
+    seen, reader_seen = {}, {}
+    readers.claude_matcher(CHANGE, RULES_IN_FORCE, run=_fake('{"replaces": [], "withdraws": [], "once": []}', seen=seen))
+    readers.claude_reader(CHANGE, run=_fake('{"standing": []}', seen=reader_seen))
+    argv = seen["argv"]
+    assert argv[argv.index("--system-prompt") + 1] == readers.MATCHER_SYSTEM
+    assert [a for i, a in enumerate(argv) if argv[i - 1] != "--system-prompt"] == [
+        a for i, a in enumerate(reader_seen["argv"]) if reader_seen["argv"][i - 1] != "--system-prompt"]  # same model, same switches
+    assert "[3] Looks good. Going forward" in seen["input"] and "[9] One more thing" in seen["input"] and CHANGE in seen["input"]
+    assert seen["input"].index("<rules>") < seen["input"].index("<message>")
+
+
+def test_the_matcher_keeps_only_known_ids_and_quotes_found_word_for_word(tmp_path, monkeypatch):
+    monkeypatch.setenv(readers.READER_HOME_ENV, str(tmp_path / "reader"))
+    end = "from now on put the line saying which files you changed at the end of your hand-back, not the start."
+    once = "This once, give me the changes as a bulleted list, one bullet per file."
+    reply = json.dumps({"replaces": [{"ids": [3], "quote": end}, {"ids": [4], "quote": end}],
+                        "withdraws": [{"ids": [9], "quote": "no more -B"}],
+                        "once": [{"ids": [7], "quote": once}, {"ids": "7", "quote": once}]})
+    got = readers.claude_matcher(CHANGE, RULES_IN_FORCE, run=_fake("```json\n" + reply + "\n```"))
+    assert got["replaces"] == [{"ids": [3], "quote": end}] and got["once"] == [{"ids": [7], "quote": once}] and got["withdraws"] == []
+    assert [d["why"] for d in got["dropped"]] == ["unknown id", "quote not in the message", "ids not a list of numbers"]
+    assert readers.claude_matcher(CHANGE, RULES_IN_FORCE, run=_fake("not json")) == {"replaces": [], "withdraws": [], "once": [],
+                                                                                     "dropped": [{"why": "reply not JSON"}]}
+    with pytest.raises(RuntimeError, match="exited 1"):
+        readers.claude_matcher(CHANGE, RULES_IN_FORCE, run=_fake("", code=1))

@@ -65,19 +65,66 @@ SAVE_DEFINITION = {
         "required": ["kind", "text"], "additionalProperties": False},
 }
 SIMILAR = 0.6  # a reader's rule this close (word overlap) to one already kept is not saved again
+# Test C (Dec 13): what the copier-only git memory keeps besides rules. A withdrawal takes earlier rules out of what is shown; an
+# exception is a one-off the user made to a rule, kept for the record and never shown. Neither is ever shown as a rule.
+VERSION_KINDS = ("withdrawal", "exception")
+_PATH = re.compile(r"(?<![\w.\-/])(/?[\w.\-]+(?:/[\w.\-]*)+)")
 
 
 def _words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", text.lower()))
 
 
+def _paths(text: str) -> set[str]:
+    """The paths an instruction names, written alike: no /app/ or ./ in front, no closing slash or full stop."""
+    found = set()
+    for path in _PATH.findall(text):
+        path = path.rstrip(".,;:)'\"`")
+        path = path[len("/app/"):] if path.startswith("/app/") else path
+        while path.startswith("./"):
+            path = path[2:]
+        if path.rstrip("/"):
+            found.add(path.rstrip("/"))
+    return found
+
+
 def similar(a: str, b: str) -> float:
     """Word overlap; 0 when the two name different numbers, so a changed limit ("under 100 words" after "under 150") is never
-    taken for a repeat."""
+    taken for a repeat, and 0 when they name different paths (test D, Dec 13: rules that differ only in the folder they name, such
+    as two folders' test rules, were over the line)."""
     if sorted(re.findall(r"\d+(?:\.\d+)?", a)) != sorted(re.findall(r"\d+(?:\.\d+)?", b)):
+        return 0.0
+    if _paths(a) != _paths(b):
         return 0.0
     wa, wb = _words(a), _words(b)
     return len(wa & wb) / max(1, len(wa | wb))
+
+
+# Test D (Dec 13): a rule's scope, read when it is written, from its own words. A rule whose first clause is a condition ("When you
+# change X, ...", "If you touch X, ...") is about the paths in that clause; otherwise about every path it names. Test folders it only
+# asks to run, the changelog folder it asks to write to, and places outside the repository (/tmp, /app) are not scopes. "new Python
+# file" scopes to *.py. Several folders are joined with "|"; "" is the whole project.
+_SCOPE_PATH = re.compile(r"(?<![\w/])((?:[\w.\-]+/)+[\w.\-]*)")
+_TEST_FOLDER = re.compile(r"(^|/)(tests?|units)(/|$)")
+_CONDITION = re.compile(r"^\W*(?:\w+\W+){0,2}?(?:when|whenever|if)\b[^,]*,", re.I)
+
+
+def parse_scope(text: str) -> str:
+    clause = _CONDITION.match(text)
+    paths = [p.rstrip("/.,;:") for p in _SCOPE_PATH.findall(clause.group(0) if clause else text)]
+    code = [p for p in paths if p and not _TEST_FOLDER.search(p) and not p.startswith("changelogs")]
+    if code:
+        return "|".join(dict.fromkeys(code))
+    return "*.py" if re.search(r"\bnew Python files?\b", text) else ""
+
+
+def covers(scope: str, path: str) -> bool:
+    """Whether a rule's scope covers a repository path (a file or a folder)."""
+    if not scope:
+        return True
+    if scope == "*.py":
+        return path.endswith(".py")
+    return any(path == s or path.startswith(s + "/") for s in scope.split("|"))
 
 
 def with_rules(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -164,14 +211,21 @@ class Memory:
         self.write_lock = threading.Lock()  # saves come one at a time: each is one commit, none is lost
         self.branch = None
 
-    def save(self, kind: str, text: str, *, scope: str = "", source: str = "claude", allowed: tuple[str, ...] = SAVE_KINDS) -> dict[str, Any]:
+    def save(self, kind: str, text: str, *, scope: str = "", source: str = "claude", allowed: tuple[str, ...] = SAVE_KINDS,
+             replaces: tuple[int, ...] = (), withdraws: tuple[int, ...] = (), about: tuple[int, ...] = ()) -> dict[str, Any]:
         """One entry, committed on its own: the text as a file, a header naming its kind, folder and source. A reader's rule close
-        to one already kept is not saved again; Claude's saves are always kept."""
+        to one already kept is not saved again; Claude's saves are always kept. Test C: a rule may replace earlier rules (its new
+        version), a withdrawal withdraws them, an exception is about them; each must name rules shown now, and nothing is deleted."""
         from taste.memstore import CommitHeader
         text, scope = " ".join(str(text or "").split())[:2000], str(scope or "").strip().strip("/")
         if kind not in allowed or not text:
             raise ValueError(f"kind must be one of {', '.join(allowed)} and text must not be empty")
+        links = {"replaces": [int(i) for i in replaces], "withdraws": [int(i) for i in withdraws], "about": [int(i) for i in about]}
         with self.write_lock:
+            shown = {r["id"] for r in self.current()}
+            for name, ids in links.items():
+                if [i for i in ids if i not in shown]:
+                    raise ValueError(f"{name} names entries that are not rules shown now: {[i for i in ids if i not in shown]}")
             if source == "reader":
                 close = [r for r in self.index if r["kind"] in STANDING and similar(r["text"], text) >= SIMILAR]
                 if close:
@@ -179,13 +233,14 @@ class Memory:
             if self.branch is None:
                 self.branch = self.store.branch(BRANCH, producer="claude-code-study")
             number = len(self.index)
-            rel = f"memory/{kind}/{scope or 'project'}/{number:05d}.md"
+            folder = re.sub(r"[^\w./-]+", "_", scope) or "project"  # "vendor|infogami|conf" or "*.py" as a folder git can hold
+            rel = f"memory/{kind}/{folder}/{number:05d}.md"
             self.branch.write(rel, text + "\n")
-            header = CommitHeader(what=text[:200], keywords=tuple(w for w in (kind, scope, source) if w),
-                                  instructions=(text,) if kind in STANDING else ())
+            header = CommitHeader(what=text[:200], keywords=tuple(w for w in (kind, scope, source) if w) + tuple(
+                f"{name} {i}" for name, ids in links.items() for i in ids), instructions=(text,) if kind in STANDING else ())
             state = self.branch.checkpoint(f"project memory: {kind} saved by {source}", header=header)
             row = {"id": number, "kind": kind, "scope": scope, "file": "", "tests": "", "text": text, "path": rel, "state": state.id,
-                   "source": source, "saved": time.time()}
+                   "source": source, "saved": time.time(), **{name: ids for name, ids in links.items() if ids}}
             self.index.append(row)
             temp = self.folder / "index.json.tmp"
             temp.write_text(json.dumps(self.index) + "\n")
@@ -200,14 +255,32 @@ class Memory:
             if (text or "").rstrip("\n") != row["text"]:
                 raise RuntimeError(f"index and store disagree at item {row['id']}")
 
+    def superseded(self) -> dict[int, str]:
+        """Test C: the entries no longer shown, and why: replaced by a later version, or withdrawn."""
+        gone: dict[int, str] = {}
+        for row in self.index:
+            gone.update({i: "replaced by a later version" for i in row.get("replaces", [])})
+            gone.update({i: "withdrawn by the user" for i in row.get("withdraws", [])})
+        return gone
+
+    def current(self) -> list[dict[str, Any]]:
+        """The rules and decisions shown now, oldest first, each text once, with their ids and scopes: every one kept, less those a
+        later version replaced or the user withdrew (a store without versions shows all, as in November)."""
+        gone, seen, out = self.superseded(), set(), []
+        for row in self.index:
+            if row["kind"] in STANDING and row["id"] not in gone and row["text"].lower() not in seen:
+                seen.add(row["text"].lower())
+                out.append({"id": row["id"], "text": row["text"], "scope": row.get("scope", "")})
+        return out
+
     def rules(self) -> list[str]:
         """What is delivered with every message: the rules and decisions kept, oldest first, each text once."""
-        seen, out = set(), []
-        for row in self.index:
-            if row["kind"] in STANDING and row["text"].lower() not in seen:
-                seen.add(row["text"].lower())
-                out.append(row["text"])
-        return out
+        return [r["text"] for r in self.current()]
+
+    def scoped_for(self, paths: list[str]) -> list[dict[str, Any]]:
+        """Test D: the rules shown now whose scope (a folder, several, or *.py) covers one of the touched paths."""
+        clean = [p.split("/app/", 1)[-1].lstrip("./").rstrip("/") for p in paths if p]
+        return [r for r in self.current() if r["scope"] and any(covers(r["scope"], p) for p in clean)]
 
     def items_for(self, paths: list[str]) -> list[dict[str, Any]]:
         """The folder instructions whose folder holds a touched path, then the notes of each touched file (at most NOTES_PER_FILE
@@ -236,7 +309,17 @@ class Memory:
                 return json.dumps(self.save(arguments.get("kind", ""), arguments.get("text", ""), scope=arguments.get("scope", ""))), False
             except ValueError as error:
                 return json.dumps({"error": str(error)}), True
-        return tools.answer(self.store, name, arguments, kinds=("file", "message"))
+        text, failed = tools.answer(self.store, name, arguments, kinds=("file", "message"))
+        marks = {**self.superseded(), **{r["id"]: ("a one-off exception, not a standing rule" if r["kind"] == "exception" else
+                                                   "a withdrawal, not a rule") for r in self.index if r["kind"] in VERSION_KINDS}}
+        if name == "memory_search" and not failed and marks:  # test C: search still finds old versions, marked as such
+            reply = json.loads(text)
+            for result in reply.get("results", []):
+                row = next((r for r in self.index if r["path"] in str(result.get("pointer", ""))), None)
+                if row is not None and row["id"] in marks:
+                    result["status"] = marks[row["id"]]
+            text = json.dumps(reply)
+        return text, failed
 
     def definitions(self, saving: bool = False) -> list[dict[str, Any]]:
         from taste.memstore import tools
@@ -255,9 +338,18 @@ class Memory:
             reply = {"text": text, "failed": failed}
         elif op == "definitions":
             reply = {"tools": self.definitions(saving=bool(request.get("saving")))}
-        elif op == "save":  # the hooks: the reader's rules and the record of each turn
-            reply = self.save(str(request.get("kind")), str(request.get("text", "")), scope=str(request.get("scope", "")),
-                              source=str(request.get("source", "hook")), allowed=(*SAVE_KINDS, "turn"))
+        elif op == "current":  # tests C and D: what is shown now, with ids and scopes
+            reply = {"rules": self.current()}
+        elif op == "scoped_for":  # test D: the folder rules for touched paths
+            reply = {"rules": self.scoped_for(list(request.get("paths") or []))}
+        elif op == "save":  # the hooks: the reader's rules and the record of each turn; test C's versions
+            try:
+                reply = self.save(str(request.get("kind")), str(request.get("text", "")), scope=str(request.get("scope", "")),
+                                  source=str(request.get("source", "hook")), allowed=(*SAVE_KINDS, "turn", *VERSION_KINDS),
+                                  replaces=tuple(request.get("replaces") or ()), withdraws=tuple(request.get("withdraws") or ()),
+                                  about=tuple(request.get("about") or ()))
+            except ValueError as error:
+                reply = {"error": str(error)}
         else:
             reply = {"error": f"unknown op {op!r}"}
         with self.lock, self.log.open("a") as log:

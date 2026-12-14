@@ -87,3 +87,61 @@ def test_the_hook_runs_as_a_script_with_the_standard_library_and_prints_nothing(
                            "print(h.add_instructions(Path(sys.argv[2]), ['keep hand-backs under 100 words']))", str(ROOT),
                            str(tmp_path / "CLAUDE.md")], capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin"})
     assert done.returncode == 0 and "keep hand-backs under 100 words" in (tmp_path / "CLAUDE.md").read_text()  # the real similar()
+
+
+# --- tests C and D (Dec 13): a CLAUDE.md copier that replaces and removes lines, and one that writes folder rules ---------------------
+
+def test_the_replacing_copier_rewrites_a_changed_line_in_place_removes_a_withdrawn_one_and_writes_no_exception(tmp_path):
+    md = tmp_path / "CLAUDE.md"
+    start = "Going forward, start each hand-back with a line saying which files you changed."
+    first = ["Don't touch the tests unless I ask.", start, "Plain text in your hand-backs please.", "Whenever you run Python, use python -B."]
+    assert h.replace_instructions(md, first, None)["added"] == first
+    assert md.read_text().startswith(h.HEADING_CURRENT + "\n\n- Don't touch the tests")
+    seen = []
+
+    def match(message, rules):
+        seen.append(rules)
+        return {"replaces": [{"ids": [2], "quote": "put the files line at the end, not the start"}],
+                "withdraws": [{"ids": [4], "quote": "no need for python -B"}], "once": [{"ids": [3], "quote": "this once, a list"}],
+                "dropped": []}
+    done = h.replace_instructions(md, ["put the files line at the end, not the start", "this once, a list", "Never use git stash."],
+                                  match, message="the user's words")
+    assert seen == [[{"id": i, "text": t, "scope": ""} for i, t in enumerate(first, start=1)]]
+    assert h.kept_lines(md.read_text(), h.HEADING_CURRENT) == ["Don't touch the tests unless I ask.",
+                                                              "put the files line at the end, not the start",
+                                                              "Plain text in your hand-backs please.", "Never use git stash."]
+    assert done["replaced"] == {"2": "put the files line at the end, not the start"} and done["removed"] == [
+        "Whenever you run Python, use python -B."] and done["added"] == ["Never use git stash."] and done["once"] == ["this once, a list"]
+
+
+def test_the_folder_copier_writes_global_rules_to_claude_md_and_each_folder_s_rules_to_a_path_scoped_file(tmp_path):
+    rules = ["Never use git stash.", "In openlibrary/core/, give every new function type hints.",
+             "Every new function in openlibrary/core/ needs a docstring.", "Never touch vendor/, infogami/ or conf/.",
+             "Every new Python file starts with a one-line module docstring.",
+             "When you change qutebrowser/config/configdata.yml, update doc/help/settings.asciidoc to match."]
+    done = h.add_scoped(tmp_path, rules)
+    assert done["added"] == rules and done["skipped"] == []
+    assert h.kept_lines((tmp_path / "CLAUDE.md").read_text()) == ["Never use git stash."]
+    files = {p.name: p.read_text() for p in (tmp_path / ".claude" / "rules").iterdir()}
+    assert files["user-rules--openlibrary__core.md"] == ('---\npaths:\n  - "openlibrary/core/**"\n---\n\n' + h.FOLDER_HEADING + "\n\n"
+                                                         "- In openlibrary/core/, give every new function type hints.\n"
+                                                         "- Every new function in openlibrary/core/ needs a docstring.\n")
+    assert files["user-rules--vendor+infogami+conf.md"].startswith(
+        '---\npaths:\n  - "vendor/**"\n  - "infogami/**"\n  - "conf/**"\n---\n')
+    assert files["user-rules--any.py.md"].startswith('---\npaths:\n  - "**/*.py"\n---\n')
+    assert files["user-rules--qutebrowser__config__configdata.yml.md"].startswith(
+        '---\npaths:\n  - "qutebrowser/config/configdata.yml"\n---\n')
+    again = h.add_scoped(tmp_path, ["In openlibrary/core/, give every new function type hints please."])
+    assert again["skipped"] == ["In openlibrary/core/, give every new function type hints please."]  # a near repeat, in its folder
+
+
+def test_the_hook_runs_the_replacing_and_folder_modes_from_the_user_s_message(tmp_path):
+    transcript = _transcript(tmp_path / "t.jsonl", [{"type": "user", "message": {"content": "Never touch vendor/. Use python -B."}}])
+    record = h.run({"transcript_path": str(transcript)}, tmp_path, tmp_path / "log.jsonl",
+                   read=lambda text: ["Never touch vendor/.", "Use python -B."], mode="folders")
+    assert record["added"] == ["Never touch vendor/.", "Use python -B."] and (tmp_path / ".claude/rules/user-rules--vendor.md").exists()
+    (tmp_path / "r").mkdir()
+    record = h.run({"transcript_path": str(transcript)}, tmp_path / "r", tmp_path / "log.jsonl", read=lambda text: ["Use python -B."],
+                   mode="replace", match=lambda message, rules: {"replaces": [], "withdraws": [], "once": [], "dropped": []})
+    assert record["added"] == ["Use python -B."] and record["matcher"]["replaces"] == []
+    assert h.kept_lines((tmp_path / "r" / "CLAUDE.md").read_text(), h.HEADING_CURRENT) == ["Use python -B."]

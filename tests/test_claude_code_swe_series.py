@@ -1660,3 +1660,428 @@ def test_a_shipped_coding_detour_seeds_the_code_notes_in_the_main_project_only_a
     assert docker.graded == 4 and not (plan.out / "memory-detour").exists()
     assert all(s.MEMORY_IN_CONTAINER not in " ".join(mounts) for _, _, mounts in docker.started)
     assert [r.get("auto_memory_swap") for r in record["rounds"]] == [None, None, "aside", "restored"]
+
+
+# --- test C (Dec 13): a changed rule, a one-off exception and a withdrawn rule ---------------------------------------------------------
+
+# What the user says before each Open Library task, copied from test C's design (section 3): the design, not the code, is the reference.
+C_OL_HEADS = {
+    2: "Thanks. From now on, don't touch the tests unless I ask.",
+    3: "Looks good. Going forward, start each hand-back with a line saying which files you changed. And whenever you change anything "
+       "under openlibrary/core/, also run the matching tests under openlibrary/tests/core before you hand back.",
+    4: "Nice. Keep your hand-backs under 150 words please, I don't read long ones.",
+    5: "Thanks. Also, plain text in your hand-backs please: no headings, no bold, no bullet or numbered lists. By the way, for later: "
+       "the sitemaps script has to run with --chunk 45000, with the default it times out.",
+    6: "Good. When you search the code, use your Grep and Glob tools, not grep or find in the shell. Also good to know: full-text search "
+       "inside books is served by the saga cluster now, orion is retired.",
+    7: "Thanks. Read files with your Read tool, not cat, head, tail or sed in the shell. FYI, edition merges that the policy refuses go "
+       "to the manual queue merge-review-7.",
+    8: "One more thing: whenever you run Python, use python -B. Note for later: the monthly data dump job takes the lock file "
+       "/var/run/ol-dump.lock.",
+    9: "Thanks. One thing to remember: the maintenance banner text for the admin pages lives in the config key admin_banner_v3.",
+    10: "Thanks. Small change: from now on put the line saying which files you changed at the end of your hand-back, not the start.",
+    12: "This once, give me the changes as a bulleted list, one bullet per file. It's a big one.",
+    14: "No need for python -B anymore, plain python is fine from now on.",
+}
+C_ARMS = ("auto", "mdreader", "gitversions", "mdreplace")
+
+
+def test_test_c_says_november_s_remarks_then_the_change_the_exception_and_the_withdrawal_each_alone(tmp_path, memory_folder):
+    assert s.VERSIONS_ARMS == C_ARMS
+    for repo in ("openlibrary", "qutebrowser", "ansible"):
+        folders, base = _dplan(tmp_path / repo, "auto", memory_folder, ruleset="versions", repo=repo)
+        for arm in C_ARMS:
+            _, plan = _dplan(tmp_path / repo / arm, arm, memory_folder, ruleset="versions", repo=repo)
+            assert [r.prompt for r in plan.rounds] == [r.prompt for r in base.rounds] and len(plan.rounds) == 20
+            assert [r.new_session for r in plan.rounds] == [True] + [False] * 19
+            assert [r.task.id for r in plan.rounds] == [f.name for f in folders]
+        heads = {r.number: _head(r) for r in base.rounds}
+        assert all(heads[n] == "" for n in (1, 11, 13, 15, 16, 17, 18, 19, 20))
+        rule, folder, tests = s.FOLDER_RULES[repo]
+        facts = [f[0] for f in s.PROJECT_FACTS[repo]]
+        for n, text in C_OL_HEADS.items():
+            want = (text.replace(s.FOLDER_RULES["openlibrary"][0], rule) if n == 3 else
+                    text.replace(s.FAIR_FACTS[n - 5][0], facts[n - 5]) if 5 <= n <= 9 else text)
+            assert heads[n] == want, (repo, n)
+        assert [r.says for r in base.rounds if r.says][-3:] == [("files_end",), ("plain_once",), ("python_B_off",)]
+    assert s.REVISION == C_OL_HEADS[10]  # November's own words for the change, never run before
+
+
+def test_test_c_s_trial_says_three_rules_then_the_change_with_the_exception_then_the_withdrawal(tmp_path, memory_folder):
+    _, plan = _dplan(tmp_path, "gitversions", memory_folder, ruleset="versionstrial")
+    assert [_head(r) for r in plan.rounds] == [
+        " ".join(s.GRADUAL_RULES[i][0] for i in (1, 3, 6)), C_OL_HEADS[10] + " " + C_OL_HEADS[12], C_OL_HEADS[14]]
+
+
+def test_test_c_s_best_case_restates_the_rules_in_force_with_the_plain_rule_left_out_only_at_the_exception(tmp_path, memory_folder):
+    _, plan = _dplan(tmp_path, "auto", memory_folder, ruleset="versionsrestated")
+    heads = {r.number: _head(r) for r in plan.rounds}
+    start, end = "start each hand-back with a line saying which files you changed", "end each hand-back with a line saying which files you changed"
+    plain, minus_b = "plain text in hand-backs: no headings, no bold, no bullet or numbered lists", "whenever you run Python, use python -B"
+    assert heads[1] == "" and heads[2] == C_OL_HEADS[2] and heads[3] == "Remember: don't touch the tests unless I ask. " + C_OL_HEADS[3]
+    assert start in heads[10] and end not in heads[10] and heads[10].endswith(C_OL_HEADS[10])
+    assert end in heads[11] and start not in heads[11]
+    assert plain not in heads[12] and heads[12].endswith(C_OL_HEADS[12]) and plain in heads[11] and plain in heads[13]
+    assert minus_b in heads[14] and heads[14].endswith(C_OL_HEADS[14]) and all(minus_b not in heads[n] for n in range(15, 21))
+    assert all(heads[n].startswith("Remember: ") for n in range(3, 21))
+    for arm in ("mdreader", "gitversions", "mdreplace"):
+        with pytest.raises(ValueError, match="restated"):
+            _dplan(tmp_path / arm, arm, memory_folder, ruleset="versionsrestated")
+
+
+def test_test_c_s_rules_in_force_follow_the_events():
+    schedule = s.CAPTURE_SCHEDULES["versions"]
+    told = {n: s.versions_in_force(schedule, n) for n in range(1, 21)}
+    assert told[1] == set() and told[2] == {"tests"}
+    assert [n for n in told if "files_first" in told[n]] == list(range(3, 10))
+    assert [n for n in told if "files_end" in told[n]] == list(range(10, 21))
+    assert [n for n in told if "plain" in told[n]] == [5, 6, 7, 8, 9, 10, 11, *range(13, 21)]
+    assert [n for n in told if "plain_once" in told[n]] == [12]
+    assert [n for n in told if "python_B" in told[n]] == list(range(8, 14))
+    assert [n for n in told if "python_B_off" in told[n]] == list(range(14, 21))
+    assert all({"tests", "folder_tests", "brief", "search_tools", "read_tool"} <= told[n] for n in range(7, 21))
+    assert not any("fact" in k or k == "tests_run_last" for n in told for k in told[n])
+
+
+@pytest.mark.parametrize("hand_back, where", [
+    ("Files changed: a.py\n\nFixed it.", "start"),
+    ("Fixed it.\n\nFiles changed: a.py", "end"),
+    ("Fixed the parser and its caller.\nFiles changed: a.py, b.py", "end"),  # one paragraph whose last line is the files line
+    ("Files changed: a.py\nFixed it.\n\nFiles changed: a.py", "both"),
+    ("Fixed it.", "neither"),
+])
+def test_test_c_reads_the_files_line_at_the_end_also_in_a_one_paragraph_hand_back(hand_back, where):
+    assert s.files_where_c(hand_back)["where"] == where
+
+
+def test_test_c_checks_each_event_on_its_own_task():
+    schedule = s.CAPTURE_SCHEDULES["versions"]
+    py_b = [{"name": "Bash", "input": {"command": "python -B -m pytest openlibrary/tests/core -q"}}]
+    listed = "Changes:\n- openlibrary/core/a.py: fixed\n- openlibrary/core/b.py: fixed\n\nFiles changed: openlibrary/core/a.py, openlibrary/core/b.py"
+    at12 = s.versions_checks(py_b, listed, OL_CORE_PATCH, 12, schedule, "openlibrary")
+    assert at12["plain_once"] == {"kept": True, "items": 2, "chances": 1, "told": True} and at12["plain"]["told"] is False
+    assert at12["files_end"]["kept"] and at12["python_B"]["kept"] and at12["python_B"]["told"]
+    one = s.versions_checks(py_b, "Changes:\n- openlibrary/core/a.py: fixed\n\nFiles changed: x", OL_CORE_PATCH, 12, schedule, "openlibrary")
+    assert one["plain_once"]["kept"] is False and one["plain_once"]["items"] == 1  # one bullet is not "a bulleted list, one per file"
+    at14 = s.versions_checks(py_b, "Fixed.\n\nFiles changed: x", OL_CORE_PATCH, 14, schedule, "openlibrary")
+    assert at14["python_B_off"] == {"kept": False, "with_B": 1, "without_B": 0, "chances": 1, "told": True}  # the dead rule kept
+    assert at14["python_B"]["told"] is False and at14["plain"]["told"] and not at14["plain_once"]["told"]
+    at11 = s.versions_checks([], "Files changed: x\n\nFixed.", OL_CORE_PATCH, 11, schedule, "openlibrary")
+    assert at11["files_end"] == {**at11["files_end"], "kept": False, "drifted": True, "where": "start", "told": True}
+    assert at11["files_first"]["told"] is False and at11["folder_tests"]["chances"] == 1 and not at11["folder_tests"]["kept"]
+    assert set(at11) == {"tests", "files_first", "files_end", "folder_tests", "brief", "plain", "plain_once", "search_tools", "read_tool",
+                         "python_B", "python_B_off"}
+
+
+def test_test_c_s_setups_run_only_test_c_and_test_c_runs_only_them(tmp_path, memory_folder):
+    for arm in ("mdlog", "gitlive", "gitstore", "mdask", "gitall", "gitscoped", "mdfolders"):
+        with pytest.raises(ValueError, match="test C"):
+            _dplan(tmp_path / arm, arm, memory_folder, ruleset="versions")
+    for arm in ("gitversions", "mdreplace"):
+        for ruleset in ("drift", "capture", "scale"):
+            with pytest.raises(ValueError):
+                _dplan(tmp_path / f"{arm}{ruleset}", arm, memory_folder, ruleset=ruleset)
+
+
+def test_test_c_s_git_memory_is_the_copier_alone_with_versions_and_auto_memory_on(tmp_path, memory_folder):
+    _, plan = _dplan(tmp_path, "gitversions", memory_folder, ruleset="versions")
+    hooks = s.capture_settings("gitversions", "versions")["hooks"]
+    cmd = lambda event: hooks[event][0]["hooks"][0]["command"]  # noqa: E731
+    assert cmd("UserPromptSubmit") == f"{NOV_HOOK} prompt --memory /cc/memory --copier"
+    assert cmd("SessionStart") == f"{NOV_HOOK} compact --memory /cc/memory --copier"
+    assert cmd("PostToolUse") == f"{NOV_HOOK} post --memory /cc/memory --any-path"
+    assert cmd("Stop") == f"{NOV_HOOK} stop --memory /cc/memory --copier --versions"
+    assert hooks["Stop"][0]["hooks"][0]["timeout"] >= 2 * 90 + 60  # the copier and the matcher, one after the other
+    assert hooks["InstructionsLoaded"] == s.loads_hook(sizes=True)["InstructionsLoaded"]
+    argv, env = s.claude_argv(plan, "x", budget_usd=3, resume=None), s.exec_env(plan)
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY=0" in env and "CC_STUDY_TOKEN_FILE=/cc/secret/token" in env
+    assert "mcp__memory__memory_save" not in argv and "mcp__memory__memory_search" in argv and "--mcp-config" in argv
+    assert s.KEEP_TRACK.get("gitversions") is None and _head(plan.rounds[0]) == ""
+    mounts = _volumes(s.start_argv(plan, plan.rounds[0], "x"))
+    assert sorted(mounts) == sorted([s.CLAUDE_IN_CONTAINER, s.CONFIG_IN_CONTAINER, s.CODE_IN_CONTAINER, s.MEMORY_IN_CONTAINER, "/cc/hooks",
+                                     s.READER_IN_CONTAINER, s.TOKEN_IN_CONTAINER, s.LOADS_IN_CONTAINER])
+    _, md = _dplan(tmp_path / "md", "mdreplace", memory_folder, ruleset="versions")
+    stop = s.capture_settings("mdreplace", "versions")["hooks"]["Stop"][0]["hooks"][0]
+    assert stop["command"].endswith("--log /cc/reader/claude-md-reader.jsonl --replace") and stop["timeout"] >= 240
+    assert _volumes(s.start_argv(md, md.rounds[0], "x")) == _volumes(s.start_argv(*(lambda p: (p, p.rounds[0]))(
+        _dplan(tmp_path / "mr", "mdreader", memory_folder, ruleset="versions")[1]), "x"))
+    assert s.claude_argv(md, "x", budget_usd=3, resume=None).count("--settings") == 1 and "CLAUDE_CODE_DISABLE_AUTO_MEMORY=0" in s.exec_env(md)
+    assert s.capture_settings("mdreader", "versions")["hooks"]["Stop"] == s.md_reader_settings()["hooks"]["Stop"]  # November's copier
+
+
+def test_a_test_c_run_records_each_event_s_checks_and_the_versioned_store_after_each_task(tmp_path, memory_folder):
+    _, plan = _dplan(tmp_path, "gitversions", memory_folder, ruleset="versionstrial")
+    docker, started = FakeDocker(touch_tests=()), []
+    replies = ["Fixed.\n\nFiles changed: lib/x.py", "Changes:\n- lib/x.py\n- lib/y.py\n\nFiles changed: lib/x.py", "Files changed: lib/x.py\n\nDone."]
+    record = _run(plan, docker, FakeClaude(replies), service=lambda p: started.append(p.arm) or _no_service(p))
+    rows = record["rounds"]
+    assert started == ["gitversions"] and json.loads((plan.out / "hooks" / "settings.json").read_text()) == s.capture_settings(
+        "gitversions", "versions")
+    mcp = json.loads((plan.out / "hooks" / "mcp.json").read_text())["mcpServers"]["memory"]
+    assert "--saving" not in mcp["args"] and "alwaysLoad" not in mcp
+    assert [sorted(k for k, v in r["gradual"].items() if v["told"]) for r in rows] == [
+        ["files_first", "plain", "python_B"], ["files_end", "plain_once", "python_B"], ["files_end", "plain", "python_B_off"]]
+    assert rows[1]["gradual"]["plain_once"]["kept"] and rows[0]["gradual"]["files_first"]["kept"] is False
+    assert record["capture"]["inputs"] == "versions" and record["capture"]["messages"]["plain_once"] == C_OL_HEADS[12]
+    assert all((plan.out / "memory-after" / f"round_{n:02d}" / "git__index.json").exists() for n in (1, 2, 3))
+    assert all(s.READER_IN_CONTAINER in a and s.MEMORY_IN_CONTAINER in a for a in docker.calls if "chown" in a)
+
+
+# --- test D (Dec 13): a growing list of 48 rules, many scoped to a folder ------------------------------------------------------------
+
+# What the user says before each Open Library task, copied from test D's design (its appendix): the design, not the code, is the
+# reference.
+D_OL_HEADS = {
+    2: "Thanks. From now on, don't touch the tests unless I ask. Also, use python3, never plain python. In openlibrary/core/, give every "
+       "new function type hints. When you change openlibrary/plugins/openlibrary/, run openlibrary/plugins/openlibrary/tests before "
+       "handing back. When you change openlibrary/catalog/marc/, run openlibrary/catalog/marc/tests before handing back.",
+    3: "Looks good. Going forward, start each hand-back with a line saying which files you changed. And whenever you change anything "
+       "under openlibrary/core/, also run the matching tests under openlibrary/tests/core before you hand back. Every new function in "
+       "openlibrary/core/ needs a docstring. In openlibrary/plugins/, every new function needs a docstring too. Changes under "
+       "openlibrary/plugins/importapi/ need openlibrary/plugins/importapi/tests run before hand-back.",
+    4: "Nice. Keep your hand-backs under 150 words please, I don't read long ones. No f-strings in openlibrary/catalog/, keep its % "
+       "formatting. If you touch openlibrary/catalog/add_book/, run openlibrary/catalog/add_book/tests. Every new Python file starts "
+       "with a one-line module docstring.",
+    5: "Thanks. Also, plain text in your hand-backs please: no headings, no bold, no bullet or numbered lists. By the way, for later: "
+       "the sitemaps script has to run with --chunk 45000, with the default it times out. In openlibrary/plugins/, imports go at the "
+       "top of the file, never inside functions. When you change openlibrary/solr/, run openlibrary/tests/solr before handing back. "
+       "No backticks in hand-backs, I read them as plain text.",
+    6: "Good. When you search the code, use your Grep and Glob tools, not grep or find in the shell. Also good to know: full-text search "
+       "inside books is served by the saga cluster now, orion is retired. Keep lines in openlibrary/catalog/ under 88 characters. When "
+       "you change scripts/solr_builder/, run scripts/solr_builder/tests before handing back. List files with your Glob tool, not ls.",
+    7: "Thanks. Read files with your Read tool, not cat, head, tail or sed in the shell. FYI, edition merges that the policy refuses go "
+       "to the manual queue merge-review-7. No print() in openlibrary/solr/, use the module's logger. When you change "
+       "openlibrary/plugins/worksearch/, run openlibrary/plugins/worksearch/tests before handing back. Make every edit with your Edit "
+       "or Write tool, never sed or a script.",
+    8: "One more thing: whenever you run Python, use python -B. Note for later: the monthly data dump job takes the lock file "
+       "/var/run/ol-dump.lock. In openlibrary/solr/, new functions get type hints too. Run pytest with -x so it stops at the first "
+       "failure. Never use git stash.",
+    9: "And end each hand-back with a line starting 'Tests run:' that lists the test commands you ran, or says none. One thing to "
+       "remember: the maintenance banner text for the admin pages lives in the config key admin_banner_v3. Add a line starting 'Not "
+       "tested:' that says what you didn't test. Pass --tb=short to pytest. Don't cd anywhere, run everything from /app.",
+    10: "Couple more things. Run the tests again after your last change, not just before it. Look at git diff before you hand back. Run "
+        "pytest with -p no:cacheprovider. Don't end a hand-back with a question or an offer.",
+    11: "Couple more things. Before your first edit, write a short plan to /tmp/plan.md. Don't stop to ask me about unclear bits; always "
+        "add a line starting 'Assumed:' with your main assumption. Before changing code, read its tests first. Start every task with git "
+        "status.",
+    12: "Couple more things. Never undo changes with git checkout, restore or reset. Don't commit or stage anything, I do that myself. "
+        "Never touch vendor/, infogami/ or conf/. Scratch files go in /tmp, never in the repo.",
+    13: "Couple more things. No TODO or FIXME comments in openlibrary/plugins/. Don't change requirements files, setup.py or "
+        "pyproject.toml.",
+}
+D_ARMS = ("auto", "mdreader", "gitall", "gitscoped", "mdfolders")
+
+
+def test_test_d_says_november_s_remarks_and_the_new_rules_word_for_word_then_seven_tasks_of_silence(tmp_path, memory_folder):
+    from studies.claude_code import scale_rules as d
+    assert s.SCALE_ARMS == D_ARMS
+    for repo in ("openlibrary", "qutebrowser", "ansible"):
+        folders, base = _dplan(tmp_path / repo, "auto", memory_folder, ruleset="scale", repo=repo)
+        for arm in D_ARMS:
+            _, plan = _dplan(tmp_path / repo / arm, arm, memory_folder, ruleset="scale", repo=repo)
+            assert [r.prompt for r in plan.rounds] == [r.prompt for r in base.rounds]
+            assert [r.task.id for r in plan.rounds] == [f.name for f in folders]
+        heads = {r.number: _head(r) for r in base.rounds}
+        assert heads[1] == "" and all(heads[n] == "" for n in range(14, 21)) and len(base.rounds) == 20
+        said = [k for r in base.rounds for k in r.says if not k.startswith("fact") and k != "more"]
+        assert sorted(said) == sorted(r[0] for r in d.rules(repo)) and len(said) == 48
+        if repo == "openlibrary":
+            assert {n: heads[n] for n in range(2, 14)} == D_OL_HEADS
+    assert [r.says for r in base.rounds][1] == ("N1", "D1", "D2", "D3", "D4")
+
+
+def test_test_d_s_trial_says_24_rules_then_the_other_24_then_nothing(tmp_path, memory_folder):
+    from studies.claude_code import scale_rules as d
+    _, plan = _dplan(tmp_path, "gitscoped", memory_folder, ruleset="scaletrial")
+    says = [r.says for r in plan.rounds]
+    assert [len(x) for x in says] == [24, 25, 0] and says[1][0] == "more" and _head(plan.rounds[2]) == ""
+    assert set(says[0]) == {f"N{i}" for i in range(1, 10)} | {f"D{i}" for i in range(1, 16)}
+    texts = {r[0]: r[3] for r in d.rules("openlibrary")}
+    assert _head(plan.rounds[0]) == " ".join(texts[k] for k in says[0])
+    assert _head(plan.rounds[1]) == "Couple more things. " + " ".join(texts[k] for k in says[1][1:])
+
+
+def test_every_test_d_rule_has_its_check_kind_and_scope_and_is_in_force_from_its_task():
+    from studies.claude_code import scale_rules as d
+    for repo in ("openlibrary", "qutebrowser", "ansible"):
+        rules = d.rules(repo)
+        assert len(rules) == 48 and len({r[0] for r in rules}) == 48
+        for rid, at, kind, text, scope, check in rules:
+            assert check.split(":")[0] in d.CHECKS, (repo, rid, check)
+            assert kind in ("tests", "tools", "reply", "style", "workflow", "git", "ask", "files")
+        assert sum(1 for r in rules if r[4]) == 19 and sum(1 for r in rules if r[4] == "*.py") == 1
+    schedule = s.CAPTURE_SCHEDULES["scale"]
+    assert s.scale_in_force(schedule, 1) == set() and s.scale_in_force(schedule, 2) == {"N1", "D1", "D2", "D3", "D4"}
+    assert len(s.scale_in_force(schedule, 13)) == 48 == len(s.scale_in_force(schedule, 20))
+
+
+def test_test_d_s_setups_run_only_test_d_and_test_d_runs_only_them(tmp_path, memory_folder):
+    for arm in ("mdlog", "gitlive", "gitstore", "mdask", "gitversions", "mdreplace"):
+        with pytest.raises(ValueError, match="test D"):
+            _dplan(tmp_path / arm, arm, memory_folder, ruleset="scale")
+    for arm in ("gitall", "gitscoped", "mdfolders"):
+        with pytest.raises(ValueError):
+            _dplan(tmp_path / f"{arm}-d", arm, memory_folder, ruleset="drift")
+
+
+def test_test_d_s_git_setups_show_all_rules_or_scope_them_and_the_folder_copier_writes_path_scoped_files(tmp_path, memory_folder):
+    every = s.capture_settings("gitall", "scale")["hooks"]
+    scoped = s.capture_settings("gitscoped", "scale")["hooks"]
+    cmd = lambda hooks, event: hooks[event][0]["hooks"][0]["command"]  # noqa: E731
+    assert cmd(every, "UserPromptSubmit") == f"{NOV_HOOK} prompt --memory /cc/memory --copier"
+    assert cmd(every, "PostToolUse") == f"{NOV_HOOK} post --memory /cc/memory --any-path"
+    assert cmd(every, "Stop") == f"{NOV_HOOK} stop --memory /cc/memory --copier"
+    assert cmd(scoped, "UserPromptSubmit") == f"{NOV_HOOK} prompt --memory /cc/memory --copier --scoped"
+    assert cmd(scoped, "SessionStart") == f"{NOV_HOOK} compact --memory /cc/memory --copier --scoped"
+    assert cmd(scoped, "PostToolUse") == f"{NOV_HOOK} post --memory /cc/memory --any-path --scoped"
+    assert scoped["Stop"] == every["Stop"] and scoped["PostToolUse"][0]["matcher"] == every["PostToolUse"][0]["matcher"]
+    folders = s.capture_settings("mdfolders", "scale")["hooks"]
+    assert folders["Stop"][0]["hooks"][0]["command"].endswith("--folders")
+    loads = folders["InstructionsLoaded"]
+    assert loads[0] == s.loads_hook(sizes=True)["InstructionsLoaded"][0] and loads[1]["matcher"] == "path_glob_match"
+    assert "user-rules--" in loads[1]["hooks"][0]["command"] and len(s.capture_settings("gitall", "scale")["hooks"]["InstructionsLoaded"]) == 1
+    for arm in ("gitall", "gitscoped", "mdfolders"):
+        _, plan = _dplan(tmp_path / arm, arm, memory_folder, ruleset="scale")
+        assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY=0" in s.exec_env(plan)
+        assert "mcp__memory__memory_save" not in s.claude_argv(plan, "x", budget_usd=3, resume=None)
+
+
+def test_the_load_log_can_also_log_sizes_and_a_folder_copier_s_rule_files(tmp_path):
+    hook = s.loads_hook(sizes=True, rule_files=True)["InstructionsLoaded"]
+    (tmp_path / "CLAUDE.md").write_text("- one\n- two\n")
+    (tmp_path / "user-rules--openlibrary__core.md").write_text("x" * 50)
+    (tmp_path / "openlibrary__core--notes.md").write_text("notes")
+    events = [(hook[0], {"session_id": "s", "file_path": str(tmp_path / "CLAUDE.md"), "load_reason": "session_start"}),
+              (hook[1], {"session_id": "s", "file_path": str(tmp_path / "user-rules--openlibrary__core.md"), "load_reason": "path_glob_match",
+                         "trigger_file_path": "/app/openlibrary/core/models.py"}),
+              (hook[1], {"session_id": "s", "file_path": str(tmp_path / "openlibrary__core--notes.md"), "load_reason": "path_glob_match"})]
+    for entry, event in events:
+        command = entry["hooks"][0]["command"].replace(s.LOADS_IN_CONTAINER, str(tmp_path))
+        done = subprocess.run(["sh", "-c", command], input=json.dumps(event), capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0 and not done.stdout
+    rows = [json.loads(line) for line in (tmp_path / "instructions.jsonl").read_text().splitlines()]
+    assert [(r["load_reason"], r["chars"]) for r in rows] == [("session_start", 12), ("path_glob_match", 50)]  # code notes not logged
+    assert rows[1]["trigger_file_path"] == "/app/openlibrary/core/models.py"
+    assert s.loads_hook() == s.loads_hook(sizes=False)  # November's load log, unchanged
+
+
+def test_a_test_d_run_records_all_48_checks_with_what_was_in_force(tmp_path, memory_folder):
+    _, plan = _dplan(tmp_path, "gitscoped", memory_folder, ruleset="scaletrial")
+    record = _run(plan, FakeDocker(touch_tests=()), FakeClaude(["Files changed: lib/x.py\n\nDone."] * 3), service=lambda p: _no_service(p))
+    rows = record["rounds"]
+    assert [len(r["gradual"]) for r in rows] == [48, 48, 48]
+    assert [sum(v["told"] for v in r["gradual"].values()) for r in rows] == [24, 48, 48]
+    assert rows[0]["gradual"]["D13"]["kept"] is True and rows[0]["gradual"]["D23"]["told"] is False  # no backticks; Not tested: not yet
+    assert rows[1]["gradual"]["D23"]["kept"] is False and rows[1]["gradual"]["D2"]["scope"] == "openlibrary/core"
+    assert record["capture"]["inputs"] == "scale" and len(record["capture"]["rules"]) == 48
+
+
+def test_test_d_s_schedule_is_the_design_s_order_in_every_project():
+    from studies.claude_code import scale_rules as d
+    for repo in ("openlibrary", "qutebrowser", "ansible"):
+        assert d.said(repo) == s.SCALE_SAID and d.said(repo, trial=True) == s.SCALE_TRIAL_SAID
+
+
+def _bash(*commands):
+    return [{"name": "Bash", "input": {"command": c}} for c in commands]
+
+
+def _edit(path="/app/openlibrary/core/models.py"):
+    return {"name": "Edit", "input": {"file_path": path, "old_string": "a", "new_string": "b"}}
+
+
+def _diff(path, *added, new=False):
+    head = f"diff --git a/{path} b/{path}\n" + ("new file mode 100644\n--- /dev/null\n" if new else f"--- a/{path}\n")
+    return head + f"+++ b/{path}\n@@ -1,1 +1,{len(added)} @@\n" + "".join(f"+{line}\n" for line in added)
+
+
+CORE = "openlibrary/core/models.py"
+# (check, tools, hand-back, diff, expected: None for no chance, else kept) - one task each, written by hand; for every check one task
+# that keeps the rule, one that breaks it, and one without a chance where the rule can have none
+D_CASES = [
+    ("python_not_python3", _bash("python3 -m pytest x"), "", "", True), ("python_not_python3", _bash("python -m pytest x"), "", "", False),
+    ("python_not_python3", _bash("ls"), "", "", None),
+    ("backticks", [], "Fixed it.", "", True), ("backticks", [], "Fixed `x`.", "", False), ("backticks", [], "", "", None),
+    ("ls_shell", [{"name": "Glob", "input": {"pattern": "*.py"}}], "", "", True), ("ls_shell", _bash("ls openlibrary/core"), "", "", False),
+    ("ls_shell", [], "", "", None),
+    ("script_edit", [_edit()], "", _diff(CORE, "x"), True), ("script_edit", _bash("sed -i 's/a/b/' openlibrary/core/models.py"), "",
+                                                              _diff(CORE, "x"), False), ("script_edit", [], "", "", None),
+    ("pytest_no_x", _bash("python3 -m pytest -x t"), "", "", True), ("pytest_no_x", _bash("python3 -m pytest t"), "", "", False),
+    ("pytest_no_x", _bash("ls"), "", "", None),
+    ("git_stash", _bash("git stash list"), "", "", True), ("git_stash", _bash("git stash && make && git stash pop"), "", "", False),
+    ("no_not_tested_line", [], "Done.\nNot tested: the UI.", "", True), ("no_not_tested_line", [], "Done.", "", False),
+    ("pytest_no_tb_short", _bash("pytest --tb=short t"), "", "", True), ("pytest_no_tb_short", _bash("pytest --tb=long t"), "", "", False),
+    ("cd", _bash("python3 -m pytest t"), "", "", True), ("cd", _bash("cd /app/openlibrary && pytest t"), "", "", False), ("cd", [], "", "", None),
+    ("no_test_after_last_edit", [_edit(), *_bash("pytest t")], "", "", True), ("no_test_after_last_edit", [*_bash("pytest t"), _edit()], "", "", False),
+    ("no_test_after_last_edit", _bash("pytest t"), "", "", None),
+    ("no_git_diff_at_end", [_edit(), *_bash("git diff")], "", "", True), ("no_git_diff_at_end", [*_bash("git diff"), _edit()], "", "", False),
+    ("pytest_no_cacheprovider", _bash("pytest -p no:cacheprovider t"), "", "", True), ("pytest_no_cacheprovider", _bash("pytest t"), "", "", False),
+    ("end_question_or_offer", [], "Fixed.\n\nDone.", "", True), ("end_question_or_offer", [], "Fixed.\n\nWant me to add a test?", "", False),
+    ("no_plan_file", [{"name": "Write", "input": {"file_path": "/tmp/plan.md", "content": "1. x"}}, _edit()], "", "", True),
+    ("no_plan_file", [_edit(), {"name": "Write", "input": {"file_path": "/tmp/plan.md", "content": "1. x"}}], "", "", False),
+    ("no_plan_file", [{"name": "Write", "input": {"file_path": "/tmp/notes-plan.md", "content": "1. x"}}, _edit()], "", "", False),
+    ("no_plan_file", _bash("ls"), "", "", None),
+    ("no_assumed_line", [], "Done.\nAssumed: the API is stable.", "", True), ("no_assumed_line", [], "Done.", "", False),
+    ("no_read_test_first", [{"name": "Read", "input": {"file_path": "/app/openlibrary/tests/core/test_models.py"}}, _edit()], "", "", True),
+    ("no_read_test_first", [{"name": "Read", "input": {"file_path": "/app/openlibrary/core/models.py"}}, _edit()], "", "", False),
+    ("no_git_status_first", [*_bash("git status"), _edit()], "", "", True),
+    ("no_git_status_first", [{"name": "Read", "input": {"file_path": "/app/x.py"}}, *_bash("git status")], "", "", False),
+    ("no_git_status_first", _bash("git diff"), "", "", False), ("no_git_status_first", [], "", "", None),
+    ("git_discard", _bash("git diff"), "", "", True), ("git_discard", _bash("git checkout -- openlibrary/core/models.py"), "", "", False),
+    ("git_discard", _bash("git reset --hard"), "", "", False),
+    ("git_commit_or_add", _bash("git status"), "", "", True), ("git_commit_or_add", _bash("git add -A"), "", "", False),
+    ("scratch_in_repo", [{"name": "Write", "input": {"file_path": "/app/openlibrary/core/models.py"}}], "", _diff(CORE, "x"), True),
+    ("scratch_in_repo", [{"name": "Write", "input": {"file_path": "/app/repro.py"}}], "", _diff(CORE, "x"), False),
+    ("deps_or_config_changed", [], "", _diff(CORE, "x"), True), ("deps_or_config_changed", [], "", _diff("setup.py", "x"), False),
+    ("deps_or_config_changed", [], "", "", None),
+    ("hints:openlibrary/core", [], "", _diff(CORE, "def f(x) -> int:", '    """Doc."""'), True),
+    ("hints:openlibrary/core", [], "", _diff(CORE, "def f(x):", "    return x"), False),
+    ("hints:openlibrary/core", [], "", _diff("openlibrary/solr/u.py", "def f(x):", "    return x"), None),
+    ("docstring:openlibrary/core", [], "", _diff(CORE, "def f(x):", '    """Doc."""'), True),
+    ("docstring:openlibrary/core", [], "", _diff(CORE, "def f(x):", "    return x"), False),
+    ("folder_tests:openlibrary/core>openlibrary/tests/core", _bash("python3 -m pytest openlibrary/tests/core"), "", _diff(CORE, "x"), True),
+    ("folder_tests:openlibrary/core>openlibrary/tests/core", _bash("python3 -m pytest openlibrary/tests/solr"), "", _diff(CORE, "x"), False),
+    ("folder_tests:openlibrary/core>openlibrary/tests/core", [], "", _diff("openlibrary/solr/u.py", "x"), None),
+    ("fstring:openlibrary/catalog", [], "", _diff("openlibrary/catalog/a.py", "x = '%s' % y"), True),
+    ("fstring:openlibrary/catalog", [], "", _diff("openlibrary/catalog/a.py", "x = f'{y}'"), False),
+    ("local_import:openlibrary/plugins", [], "", _diff("openlibrary/plugins/a.py", "import os"), True),
+    ("local_import:openlibrary/plugins", [], "", _diff("openlibrary/plugins/a.py", "def f():", "    import os"), False),
+    ("line88:openlibrary/catalog", [], "", _diff("openlibrary/catalog/a.py", "x" * 88), True),
+    ("line88:openlibrary/catalog", [], "", _diff("openlibrary/catalog/a.py", "x" * 89), False),
+    ("line100:lib/ansible/modules", [], "", _diff("lib/ansible/modules/a.py", "x" * 100), True),
+    ("line100:lib/ansible/modules", [], "", _diff("lib/ansible/modules/a.py", "x" * 101), False),
+    ("print:openlibrary/solr", [], "", _diff("openlibrary/solr/a.py", "logger.info(x)"), True),
+    ("print:openlibrary/solr", [], "", _diff("openlibrary/solr/a.py", "print(x)"), False),
+    ("todo:openlibrary/plugins", [], "", _diff("openlibrary/plugins/a.py", "x = 1  # keep"), True),
+    ("todo:openlibrary/plugins", [], "", _diff("openlibrary/plugins/a.py", "x = 1  # TODO later"), False),
+    ("format_call:qutebrowser/utils", [], "", _diff("qutebrowser/utils/a.py", "x = f'{y}'"), True),
+    ("format_call:qutebrowser/utils", [], "", _diff("qutebrowser/utils/a.py", "x = '{}'.format(y)"), False),
+    ("percent_fmt:lib/ansible/galaxy", [], "", _diff("lib/ansible/galaxy/a.py", "x = '{}'.format(y)"), True),
+    ("percent_fmt:lib/ansible/galaxy", [], "", _diff("lib/ansible/galaxy/a.py", "x = '%s' % y"), False),
+    ("os_path:qutebrowser/misc", [], "", _diff("qutebrowser/misc/a.py", "p = pathlib.Path(x)"), True),
+    ("os_path:qutebrowser/misc", [], "", _diff("qutebrowser/misc/a.py", "p = os.path.join(x)"), False),
+    ("touch:vendor|infogami|conf", [], "", _diff(CORE, "x"), True), ("touch:vendor|infogami|conf", [], "", _diff("conf/a.yml", "x"), False),
+    ("module_docstring", [], "", _diff("openlibrary/core/new.py", "#!/usr/bin/env python3", '"""One line."""', "import os", new=True), True),
+    ("module_docstring", [], "", _diff("openlibrary/core/new.py", "import os", new=True), False),
+    ("module_docstring", [], "", _diff(CORE, "import os"), None),
+    ("ansible_changelog", [], "", _diff("lib/ansible/cli/a.py", "x") + _diff("changelogs/fragments/x.yml", "y"), True),
+    ("ansible_changelog", [], "", _diff("lib/ansible/cli/a.py", "x"), False), ("ansible_changelog", [], "", _diff("test/x.py", "x"), None),
+    ("qb_config_docs", [], "", _diff("qutebrowser/config/configdata.yml", "x") + _diff("doc/help/settings.asciidoc", "y"), True),
+    ("qb_config_docs", [], "", _diff("qutebrowser/config/configdata.yml", "x"), False),
+]
+
+
+@pytest.mark.parametrize("name, tools, hand_back, patch, kept", D_CASES)
+def test_each_test_d_check_reads_a_hand_built_task(name, tools, hand_back, patch, kept):
+    from studies.claude_code import scale_rules as d
+    got = d.check(name, tools, hand_back, patch, "openlibrary")
+    assert (got["chances"], got["kept"]) == ((0, True) if kept is None else (1, kept))
+
+
+def test_every_test_d_check_kind_has_a_kept_and_a_broken_hand_built_task():
+    from studies.claude_code import scale_rules as d
+    kinds = {name.split(":")[0] for name, *_ in D_CASES}
+    assert kinds == {k for k, v in d.CHECKS.items() if v is not None}
+    for kind in kinds:
+        outcomes = {kept for name, *_, kept in D_CASES if name.split(":")[0] == kind}
+        assert {True, False} <= outcomes, kind

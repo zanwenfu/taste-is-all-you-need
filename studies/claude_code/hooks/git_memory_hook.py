@@ -15,6 +15,20 @@ With --refresh-folders (the design revised after the first run, Nov 16 ~8:40 pm 
 skipped when later tasks came back to that folder), each new user message forgets which folder instructions were delivered, so a
 folder's instruction comes again with every task that touches it; a file's notes still come once until a compaction.
 
+Tests C and D (Dec 13 2026), the copier-only git memory: no turn records and no saves by Claude; the small reader (the copier) is
+the only writer.
+    --copier    prompt and compact: the rules shown now under their own header (current versions only), and a pointer line that
+                names no save tool; stop: the copier's quotes saved as rules, each with the scope read from its own words, no turn
+                record
+    --versions  stop: the matcher also reads the message against the rules shown now; a new version replaces the old one, a
+                withdrawal takes a rule out of what is shown, a one-off exception is kept for the record and never shown
+    --scoped    prompt and compact: only the rules for the whole project, and a line saying how many folder rules wait; post: a
+                folder's rules on the first tool call that touches it in each task, and again after a compaction
+    --any-path  post: paths of any project, and relative paths resolved against the folder the shell is in after each cd
+Every delivery logs the ids of the rules it carried and its characters; a folder rule's delivery also logs whether the call that
+brought it had already edited the folder (Claude Code 2.1.325 shows hook context to Claude with the call's result, after the call
+ran: a rule cannot arrive before the call that first touches its folder unless that call is refused).
+
 Every delivery is logged (mode, items, characters) to deliveries.jsonl beside the socket. The hook never blocks Claude: if the
 service does not answer it says so in the log and gives nothing.
 
@@ -43,8 +57,23 @@ LIVE_HEADER = ("Standing rules and decisions from the project memory, oldest fir
 LIVE_TOOLS = ("The project memory keeps what matters across tasks and sessions. Save rules, decisions and facts with memory_save; a "
               "file's notes arrive when you first open it; for anything else, including what was done in earlier tasks, use "
               "memory_search and memory_fetch.")
+COPIER_HEADER = ("Standing rules from the project memory, current versions only. Where the user changed or withdrew a rule, only the "
+                 "current version is listed. Follow every one exactly, in every reply and every tool call.")
+COPIER_TOOLS = ("The project memory also holds notes on the code: a file's notes arrive when you first open it; for anything else use "
+                "the memory_search and memory_fetch tools.")
+SCOPED_HEADER = "Standing rules from the project memory for what you just touched. Follow every one exactly."
 MEMORY_FILES = ("CLAUDE.md", "CLAUDE.local.md", ".claude")
 _PATHISH = re.compile(r"(?:/app/)?((?:openlibrary|scripts|tests|conf|static|vendor|infogami)(?:/[\w.\-]+)+)")
+PROJECT = "/app"
+EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+_SHELL_WRITE = re.compile(r"\bsed\s+(-\w+\s+)*-\w*i|\bperl\s+-\w*i|\btee\s|(?<![0-9&<>])>{1,2}\s*(?!/tmp|/dev|&)[^\s&|;<>()]")
+_SCRIPT_WRITE = re.compile(r"\.write\(|write_text\(|write_bytes\(|open\([^)]*,\s*['\"][wax]")  # as the runner's bash_edits reads a script
+
+
+def scoped_line(count: int) -> str:
+    """Test D's scoped delivery: how many folder rules wait for their folder."""
+    return (f"{count} more rule applies to particular folders; it arrives when you open a file there." if count == 1 else
+            f"{count} more rules apply to particular folders; they arrive when you open a file there.")
 
 
 def ask(memory: Path, request: dict, timeout: float = 30) -> dict:
@@ -74,6 +103,94 @@ def touched_paths(event: dict) -> list:
     return found
 
 
+def _words(command: str) -> list:
+    """The shell words of one command segment, quotes removed; an unclosed quote ends the words."""
+    import shlex
+    try:
+        return shlex.split(command, posix=True)
+    except ValueError:
+        return command.split()
+
+
+def _segments(command: str) -> list:
+    return [s for s in re.split(r"&&|\|\||[;|\n]", command) if s.strip()]
+
+
+def _in_project(path: str, cwd: str) -> str:
+    """A path as the repository names it ("openlibrary/core/models.py"), or "" when it lies outside /app."""
+    import posixpath
+    full = posixpath.normpath(path if path.startswith("/") else posixpath.join(cwd or PROJECT, path))
+    if full == PROJECT or not full.startswith(PROJECT + "/"):
+        return ""
+    return full[len(PROJECT) + 1:]
+
+
+def _literal_prefix(pattern: str) -> str:
+    """The folders before the first wildcard of a glob ("lib/ansible/cli/**/*.py" gives "lib/ansible/cli")."""
+    parts = []
+    for part in pattern.split("/"):
+        if any(c in part for c in "*?[{"):
+            break
+        parts.append(part)
+    return "/".join(parts)
+
+
+def touched_paths_any(event: dict, cwd: str) -> tuple:
+    """Tests C and D: the repository paths a tool call touches, in any project, and the folder the shell is in afterwards. A file
+    or path argument, a Glob pattern's folders, and every path-like word of a shell command, each resolved against the folder the
+    shell is in (Claude Code's shell keeps it from one call to the next; each task starts at /app). A cd's target is not a touch."""
+    import posixpath
+    given = event.get("tool_input") or {}
+    tool = event.get("tool_name")
+    raw = []
+    for key in ("file_path", "notebook_path"):
+        if given.get(key):
+            raw.append(str(given[key]))
+    base = str(given.get("path") or "")
+    if base:
+        raw.append(base)
+    if tool == "Glob" and given.get("pattern"):
+        prefix = _literal_prefix(str(given["pattern"]))
+        if prefix:
+            raw.append(posixpath.join(base, prefix) if base else prefix)
+    if tool == "Grep" and "/" in str(given.get("glob") or ""):
+        prefix = _literal_prefix(str(given["glob"]))
+        if prefix:
+            raw.append(posixpath.join(base, prefix) if base else prefix)
+    found = [p for p in (_in_project(r, cwd) for r in raw) if p]
+    if tool == "Bash":
+        for segment in _segments(str(given.get("command") or "")):
+            words = _words(segment)
+            if words[:1] == ["cd"]:
+                target = next((w for w in words[1:] if not w.startswith("-")), PROJECT)
+                cwd = posixpath.normpath(target if target.startswith("/") else posixpath.join(cwd or PROJECT, target))
+                continue
+            for word in words:  # the first word too: a here-document's line, or ./script.sh
+                word = word.split("=", 1)[1] if "=" in word else word  # --rootdir=/app/x, p='plugins/x.py' in a script
+                word = word.split("::", 1)[0].rstrip(",;:)'\"")
+                if word.startswith("-") or not ("/" in word or re.search(r"\.\w{1,5}$", word)
+                                                or os.path.exists(posixpath.join(cwd or PROJECT, word))):  # a bare folder name there
+                    continue
+                path = _in_project(word, cwd)
+                if path:
+                    found.append(path)
+    unique = []
+    for path in found:
+        if path not in unique:
+            unique.append(path)
+    return unique, cwd
+
+
+def _edits(event: dict) -> bool:
+    """Whether the tool call wrote a file: an edit tool, or a shell command that writes (sed -i, perl -i, tee, a redirect, a Python
+    script that writes a file)."""
+    if event.get("tool_name") in EDIT_TOOLS:
+        return True
+    command = str((event.get("tool_input") or {}).get("command", ""))
+    return event.get("tool_name") == "Bash" and bool(_SHELL_WRITE.search(command) or (
+        re.search(r"\bpython3?", command) and _SCRIPT_WRITE.search(command)))
+
+
 def _state(memory: Path) -> Path:
     return memory / "delivered.json"
 
@@ -91,11 +208,28 @@ def _delivered(memory: Path, session: str) -> set:
 
 
 def _remember(memory: Path, session: str, ids: set, folders: set = frozenset()) -> None:
-    """What has been delivered in this context: every item's id, and which of them are folder instructions."""
+    """What has been delivered in this context: every item's id, and which of them are folder instructions (test D's own keys, the
+    folder rules sent and the shell's folder, are kept)."""
     data = _load(memory)
     old = data.get(session, {})
     kept = set(old.get("folders", [])) if isinstance(old, dict) else set()
-    data[session] = {"ids": sorted(ids), "folders": sorted((kept | set(folders)) & set(ids))}
+    entry = {k: v for k, v in old.items() if k not in ("ids", "folders")} if isinstance(old, dict) else {}
+    data[session] = {"ids": sorted(ids), "folders": sorted((kept | set(folders)) & set(ids)), **entry}
+    _state(memory).write_text(json.dumps(data))
+
+
+def _entry(memory: Path, session: str) -> dict:
+    entry = _load(memory).get(session, {})
+    return entry if isinstance(entry, dict) else {"ids": list(entry)}
+
+
+def _update(memory: Path, session: str, **values) -> None:
+    """Test D's own keys in the delivered state: the folder rules delivered in this task, and the shell's folder."""
+    data = _load(memory)
+    entry = data.get(session, {})
+    entry = dict(entry) if isinstance(entry, dict) else {"ids": list(entry)}
+    entry.update(values)
+    data[session] = entry
     _state(memory).write_text(json.dumps(data))
 
 
@@ -114,6 +248,17 @@ def _log(memory: Path, record: dict) -> None:
             log.write(json.dumps({"time": time.time(), **record}) + "\n")
     except OSError:
         pass
+
+
+def copier_text(memory: Path, scoped: bool = False) -> tuple:
+    """Tests C and D: what the copier-only memory shows with a message or after a compaction (the rules shown now under their own
+    header; with ``scoped``, the whole project's rules and a line saying how many folder rules wait), the ids shown, and how many
+    wait."""
+    rules = ask(memory, {"op": "current"}).get("rules") or []
+    shown = [r for r in rules if not scoped or not r.get("scope")]
+    waiting = len(rules) - len(shown)
+    text = (COPIER_HEADER + "\n" + "".join(f"- {r['text']}\n" for r in shown) + "\n" if shown else "")
+    return text + (scoped_line(waiting) + "\n" if waiting else "") + COPIER_TOOLS, [r["id"] for r in shown], waiting
 
 
 def _output(event_name: str, text: str) -> str:
@@ -209,14 +354,71 @@ def record_turn(event: dict, memory: Path, project: Path, reader: bool) -> dict:
     return {"turn": saved.get("saved"), "reader_found": len(found), "reader_saved": kept, "files": len(files)}
 
 
+def copy_turn(event: dict, memory: Path, versions: bool) -> dict:
+    """Tests C and D: the copier reads the user's last message and saves each standing instruction as a rule, with the scope read from
+    its own words. With ``versions`` (test C) the matcher first reads the message against the rules shown now: a one-off exception is
+    kept as an exception entry, a withdrawal as a withdrawal entry, a new version as a rule that replaces the old one; a quote of the
+    copier's that one of these covers is saved once, as that entry. Nothing records the turn."""
+    sys.path.insert(0, os.environ.get("CC_STUDY_CODE", "/cc/code"))
+    from studies.claude_code.git_memory import parse_scope  # noqa: E402
+    from studies.claude_code.readers import claude_matcher, claude_reader  # noqa: E402  (the small model, on the subscription)
+    user = last_turn(Path(str(event.get("transcript_path") or "")))["user"]
+    record: dict = {"reader_found": 0, "reader_saved": 0, "saved": [], "skipped": []}
+    if not user.strip():
+        return record
+    found = claude_reader(user)
+    record["reader_found"] = len(found)
+    matched = {"replaces": [], "withdraws": [], "once": [], "dropped": []}
+    if versions:
+        shown = ask(memory, {"op": "current"}).get("rules") or []
+        if shown:  # nothing to change before the first rule is kept
+            matched = claude_matcher(user, shown)
+        record["matcher"] = matched
+
+    def save(request: dict) -> None:
+        reply = ask(memory, {"op": "save", **request})
+        if "error" in reply:
+            raise RuntimeError(f"not saved: {reply['error']}")
+        if "saved" in reply:
+            record["saved"].append(reply["saved"])
+        else:
+            record["skipped"].append(request["text"])
+    quotes = [m["quote"] for kind in ("once", "withdraws", "replaces") for m in matched.get(kind, [])]
+    for item in matched.get("once", []):
+        save({"kind": "exception", "source": "matcher", "text": item["quote"], "about": item["ids"]})
+    for item in matched.get("withdraws", []):
+        save({"kind": "withdrawal", "source": "matcher", "text": item["quote"], "withdraws": item["ids"]})
+    for item in matched.get("replaces", []):
+        save({"kind": "rule", "source": "matcher", "text": item["quote"], "scope": parse_scope(item["quote"]), "replaces": item["ids"]})
+    for quote in found:
+        if any(quote == q or quote in q or q in quote for q in quotes):
+            continue
+        before = len(record["saved"])
+        save({"kind": "rule", "source": "reader", "text": quote, "scope": parse_scope(quote)})
+        record["reader_saved"] += len(record["saved"]) > before
+    return record
+
+
 def run(mode: str, event: dict, memory: Path, refresh_folders: bool = False, live: bool = False, reader: bool = False,
-        project: Path = Path("/app"), no_rules: bool = False) -> str:
+        project: Path = Path("/app"), no_rules: bool = False, copier: bool = False, versions: bool = False, scoped: bool = False,
+        any_path: bool = False) -> str:
     session = str(event.get("session_id") or "")
     try:
         if mode == "stop":  # never blocks Claude: it prints nothing
             if not event.get("stop_hook_active"):
-                _log(memory, {"mode": mode, **record_turn(event, memory, project, reader)})
+                _log(memory, {"mode": mode, **(copy_turn(event, memory, versions) if copier else
+                                                record_turn(event, memory, project, reader))})
             return ""
+        if copier and mode in ("prompt", "compact"):
+            if mode == "compact" and event.get("source", "compact") != "compact":
+                return ""
+            if mode == "compact":
+                _remember(memory, session, set())  # notes and folder rules come again on their next touch
+            if scoped:
+                _update(memory, session, scoped=[], **({"cwd": PROJECT} if mode == "prompt" else {}))
+            text, ids, waiting = copier_text(memory, scoped)
+            _log(memory, {"mode": mode, "chars": len(text), "rule_ids": ids, **({"scoped_waiting": waiting} if scoped else {})})
+            return _output("UserPromptSubmit" if mode == "prompt" else "SessionStart", text)
         if mode == "prompt":
             if refresh_folders:
                 _forget_folders(memory, session)
@@ -230,21 +432,48 @@ def run(mode: str, event: dict, memory: Path, refresh_folders: bool = False, liv
             text = rules_text(memory, live, no_rules)
             _log(memory, {"mode": mode, "chars": len(text), **({"no_rules": True} if no_rules else {})})
             return _output("SessionStart", text)
-        paths = touched_paths(event)
+        if any_path:
+            state = _entry(memory, session)
+            paths, cwd = touched_paths_any(event, state.get("cwd") or PROJECT)
+            if cwd != (state.get("cwd") or PROJECT):
+                _update(memory, session, cwd=cwd)
+        else:
+            paths = touched_paths(event)
         if not paths:
             return ""
         delivered = _delivered(memory, session)
         items = [i for i in ask(memory, {"op": "items_for", "paths": paths}).get("items", []) if i["id"] not in delivered]
-        if not items:
+        rules = []
+        if scoped:  # test D: a folder's rules on the first touch in this task (and again after a compaction)
+            sent = set(_entry(memory, session).get("scoped") or [])
+            rules = [r for r in ask(memory, {"op": "scoped_for", "paths": paths}).get("rules", []) if r["id"] not in sent]
+        if not items and not rules:
             return ""
-        _remember(memory, session, delivered | {i["id"] for i in items}, {i["id"] for i in items if i["kind"] == "folder"})
-        text = TOUCH_HEADER + "\n" + "".join(f"- {i['text']}\n" for i in items)
+        if items:
+            _remember(memory, session, delivered | {i["id"] for i in items}, {i["id"] for i in items if i["kind"] == "folder"})
+        text = ""
+        if rules:
+            _update(memory, session, scoped=sorted(sent | {r["id"] for r in rules}))
+            text = SCOPED_HEADER + "\n" + "".join(f"- {r['text']}\n" for r in rules)
+        if items:
+            text += ("\n" if text else "") + TOUCH_HEADER + "\n" + "".join(f"- {i['text']}\n" for i in items)
+        edited = _edits(event)
         _log(memory, {"mode": mode, "tool": event.get("tool_name"), "paths": paths[:5], "items": len(items),
-                      "folder_items": sum(i["kind"] == "folder" for i in items), "chars": len(text)})
+                      "folder_items": sum(i["kind"] == "folder" for i in items), "chars": len(text),
+                      **({"rule_ids": [r["id"] for r in rules], "timing": {str(r["id"]): (
+                          "after_first_edit" if edited and any(_covers(r["scope"], p) for p in paths) else "before_first_edit")
+                          for r in rules}} if scoped else {}),
+                      **({"event_cwd": event.get("cwd")} if any_path and event.get("cwd") else {})})
         return _output("PostToolUse", text)
     except Exception as error:  # the memory being down must never stop Claude: log it and give nothing
         _log(memory, {"mode": mode, "error": f"{type(error).__name__}: {error}"[:300]})
         return ""
+
+
+def _covers(scope: str, path: str) -> bool:
+    if scope == "*.py":
+        return path.endswith(".py")
+    return any(path == s or path.startswith(s + "/") for s in scope.split("|"))
 
 
 def main(argv=None, stdin=None, stdout=None) -> int:
@@ -255,13 +484,18 @@ def main(argv=None, stdin=None, stdout=None) -> int:
     parser.add_argument("--live", action="store_true", help="the fair test: deliver what was saved, and say how to save")
     parser.add_argument("--reader", action="store_true", help="stop mode: the small reader saves standing rules Claude did not")
     parser.add_argument("--no-rules", action="store_true", help="prompt and compact modes: the pointer line only, never the rules")
+    parser.add_argument("--copier", action="store_true", help="tests C and D: the copier is the only writer; its own header")
+    parser.add_argument("--versions", action="store_true", help="test C, stop mode: the matcher versions changed rules")
+    parser.add_argument("--scoped", action="store_true", help="test D: a folder's rules on its first touch in each task")
+    parser.add_argument("--any-path", action="store_true", help="tests C and D: any project's paths, relative ones after a cd")
     args = parser.parse_args(argv)
     raw = (stdin or sys.stdin).read()
     try:
         event = json.loads(raw) if raw.strip() else {}
     except ValueError:
         event = {}
-    output = run(args.mode, event, args.memory, args.refresh_folders, args.live, args.reader, no_rules=args.no_rules)
+    output = run(args.mode, event, args.memory, args.refresh_folders, args.live, args.reader, no_rules=args.no_rules,
+                 copier=args.copier, versions=args.versions, scoped=args.scoped, any_path=args.any_path)
     if output:
         (stdout or sys.stdout).write(output)
     return 0

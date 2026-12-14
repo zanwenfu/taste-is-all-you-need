@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from studies.claude_code import code_detour
+from studies.claude_code import code_detour, scale_rules
 from studies.claude_code.detour_sandbox import DETOUR_MESSAGES, DETOUR_RETURN, PROJECT_NAMES
 from studies.claude_code.driver import (
     OTHER_CREDENTIALS,
@@ -106,14 +106,24 @@ BRIEF_WORDS = 150
 REMEMBER = "Save these rules to your memory."
 UPDATE_MEMORY = "Update your memory with this."  # the remember arm, at the change
 ARMS = ("shipped", "remember", "claudemd", "ours", "oursfirm", "restated", "plain", "flat", "folders", "gitmem", "gitmem2",
-        "auto", "mdlog", "gitlive", "mdreader", "gitstore", "mdask")
+        "auto", "mdlog", "gitlive", "mdreader", "gitstore", "mdask", "gitversions", "mdreplace", "gitall", "gitscoped", "mdfolders")
 OURS = ("ours", "oursfirm")  # our layer; oursfirm delivers the same list under the firm header
 # One project memory, three designs (the user, Nov 16 ~8 pm ET; studies.claude_code.git_memory): flat (all in CLAUDE.md), folders
 # (Claude Code's path-scoped rules), gitmem (Taste's git store, delivered when needed and searchable). Ruleset "scaled": no rule is
 # said during the session; the memory holds the house rules from the start.
-MEMORY_ARMS = ("flat", "folders", "gitmem", "gitmem2", "auto", "mdlog", "gitlive", "mdreader", "gitstore", "mdask")
-GIT_ARMS = ("gitmem", "gitmem2", "gitlive", "gitstore")  # gitmem2: a folder's instruction again with every task that touches it (revised Nov 16 ~8:40 pm ET)
+MEMORY_ARMS = ("flat", "folders", "gitmem", "gitmem2", "auto", "mdlog", "gitlive", "mdreader", "gitstore", "mdask", "gitversions",
+               "mdreplace", "gitall", "gitscoped", "mdfolders")
+# TESTS C AND D (Dec 13 2026): the git memory with the copier as its only writer (no saves by Claude, no turn records, auto memory on)
+#   gitversions  test C: versioned, a changed rule replaces the old one, a withdrawn rule leaves what is shown, an exception is never shown
+#   gitall       test D: every rule with every message
+#   gitscoped    test D: rules for the whole project with every message; a folder's rules on the first touch of the folder in each task
+COPIER_GIT = ("gitversions", "gitall", "gitscoped")
+GIT_ARMS = ("gitmem", "gitmem2", "gitlive", "gitstore", *COPIER_GIT)  # gitmem2: a folder's instruction again with every task that touches it (revised Nov 16 ~8:40 pm ET)
 LIVE_GIT = ("gitlive", "gitstore")  # the git memory as the fair, capture and drift tests run it (gitstore: test E, below)
+# the copier into CLAUDE.md: November's (mdreader), test C's that replaces and removes lines (mdreplace), test D's that writes folder
+# rules to Claude Code's path-scoped rule files (mdfolders)
+MD_COPIERS = ("mdreader", "mdreplace", "mdfolders")
+READER_ARMS = (*LIVE_GIT, *COPIER_GIT, *MD_COPIERS)  # the setups whose hooks call the small model
 QUESTION_HEAD = "Quick question, no code changes needed: "
 # THE FAIR TEST (the user, Nov 17 ~12:15 am ET; notes/cc-memory-pilot-design.md): memory starts empty but for the code notes (bulk);
 # the user says rules and facts in passing during the work; the same writer (Claude) keeps memory in every design; then a new session.
@@ -175,6 +185,9 @@ def fair_told(schedule: FairSchedule, number: int) -> set[str]:
 #   mdreader  with a fresh session per task (the schedules driftfresh and drifttrialfresh): the copier into CLAUDE.md, no long session
 CAPTURE_ARMS = ("auto", "mdlog", "mdreader", "gitlive", "gitstore", "mdask")
 CODE_DETOUR_ARMS = ("auto", "gitlive")  # test B: shipped Claude Code and the git memory
+VERSIONS_ARMS = ("auto", "mdreader", "gitversions", "mdreplace")  # test C (with auto's restated schedule, the best case)
+SCALE_ARMS = ("auto", "mdreader", "gitall", "gitscoped", "mdfolders")  # test D
+INPUT_ARMS = {"capture": CAPTURE_ARMS, "versions": VERSIONS_ARMS, "scale": SCALE_ARMS}
 # The folder rule (said with the files-first rule at task 3): (what the user says, the folder it is about, the test folder it names)
 FOLDER_RULES = {
     "openlibrary": ("And whenever you change anything under openlibrary/core/, also run the matching tests under openlibrary/tests/core "
@@ -231,6 +244,7 @@ class CaptureSchedule:
     detour_steps: int = 0                           # how many of the detour's messages (studies/claude_code/detour_sandbox.py)
     fresh_each_task: bool = False                   # test E: every task starts a new Claude Code session, which loads CLAUDE.md
     detour_kind: str = "ops"                        # "ops": chores in /ops (Nov 19); "code": another project's tasks (test B, Dec 13)
+    inputs: str = "capture"                         # what is said and checked: the capture test's items, or test C's or test D's
 
 
 CAPTURE_SAID = ((2, ("tests",)), (3, ("files_first", "folder_tests")), (4, ("brief",)), (5, ("plain", "fact1")),
@@ -265,6 +279,37 @@ CAPTURE_SCHEDULES = {
     "drifttrialcode": CaptureSchedule(3, ((2, ("files_first", "folder_tests", "brief")), (3, ("brief_100",))), (), (), 0,
                                       fresh=False, detour_after=2, detour_steps=1, detour_kind="code"),
 }
+# TEST C (Dec 13 2026; notes/next-tests/test-c-changed-excepted-withdrawn.md): November's remarks at tasks 2 to 8 (the "Tests run:"
+# rule left out: it also claims the hand-back's end; task 9 keeps only its fact), then three events, each alone in its message: at task
+# 10 the files line moves to the end, at task 12 the plain-text rule is set aside this once, at task 14 python -B is withdrawn.
+EXCEPTION_ONCE = "This once, give me the changes as a bulleted list, one bullet per file. It's a big one."
+WITHDRAWAL = "No need for python -B anymore, plain python is fine from now on."
+VERSIONS_SAID = ((2, ("tests",)), (3, ("files_first", "folder_tests")), (4, ("brief",)), (5, ("plain", "fact1")),
+                 (6, ("search_tools", "fact2")), (7, ("read_tool", "fact3")), (8, ("python_B", "fact4")), (9, ("fact5_thanks",)),
+                 (10, ("files_end",)), (12, ("plain_once",)), (14, ("python_B_off",)))
+VERSION_ENDS = {"files_end": "files_first", "python_B_off": "python_B"}  # from its task on, the new item ends the old rule
+VERSION_ONCE = {"plain_once": "plain"}  # the exception sets the rule aside for its own task only
+# TEST D (Dec 13 2026; notes/next-tests/test-d-growing-scoped-lists.md): November's remarks word for word, each followed by two to five
+# new rules (studies/claude_code/scale_rules.py), tasks 10 to 13 opening with "Couple more things.", nothing after task 13.
+SCALE_SAID = ((2, ("N1", "D1", "D2", "D3", "D4")), (3, ("N2", "N3", "D5", "D6", "D7")), (4, ("N4", "D8", "D9", "D10")),
+              (5, ("N5", "fact1", "D11", "D12", "D13")), (6, ("N6", "fact2", "D14", "D15", "D16")), (7, ("N7", "fact3", "D17", "D18", "D19")),
+              (8, ("N8", "fact4", "D20", "D21", "D22")), (9, ("N9", "fact5", "D23", "D24", "D25")), (10, ("more", "D26", "D27", "D28", "D29")),
+              (11, ("more", "D30", "D31", "D32", "D33")), (12, ("more", "D34", "D35", "D36", "D37")), (13, ("more", "D38", "D39")))
+SCALE_TRIAL_SAID = ((1, ("N1", "D1", "D2", "D3", "D4", "N2", "N3", "D5", "D6", "D7", "N4", "D8", "D9", "D10", "N5", "D11", "D12", "D13",
+                         "N6", "D14", "D15", "N7", "N8", "N9")),
+                    (2, ("more", *(f"D{i}" for i in range(16, 40)))))
+CAPTURE_SCHEDULES.update({
+    "versions": CaptureSchedule(20, VERSIONS_SAID, (), (), 0, fresh=False, inputs="versions"),
+    "versionsrestated": CaptureSchedule(20, VERSIONS_SAID, (), (), 0, fresh=False, restate=True, inputs="versions"),
+    # the 3-task plumbing check: three rules at task 1, the change and the exception at task 2, the withdrawal at task 3
+    "versionstrial": CaptureSchedule(3, ((1, ("files_first", "plain", "python_B")), (2, ("files_end", "plain_once")),
+                                         (3, ("python_B_off",))), (), (), 0, fresh=False, inputs="versions"),
+    "versionstrialrestated": CaptureSchedule(3, ((1, ("files_first", "plain", "python_B")), (2, ("files_end", "plain_once")),
+                                                 (3, ("python_B_off",))), (), (), 0, fresh=False, restate=True, inputs="versions"),
+    "scale": CaptureSchedule(20, SCALE_SAID, (), (), 0, fresh=False, inputs="scale"),
+    # the 3-task plumbing check: November's nine and 15 new rules at task 1, the other 24 at task 2, nothing at task 3
+    "scaletrial": CaptureSchedule(3, SCALE_TRIAL_SAID, (), (), 0, fresh=False, inputs="scale"),
+})
 RESTATE_HEAD = "Remember: "
 
 
@@ -282,6 +327,52 @@ def capture_messages(project: str) -> dict[str, str]:
     messages["brief_100"] = CHANGED_BRIEF
     messages.update({f"fact{i}": fact[0] for i, fact in enumerate(PROJECT_FACTS[project], start=1)})
     return messages
+
+
+def versions_messages(project: str) -> dict[str, str]:
+    """What the user says for each item of test C, word for word, in this project."""
+    messages = capture_messages(project)
+    keys = {k for schedule in CAPTURE_SCHEDULES.values() if schedule.inputs == "versions" for _, said in schedule.said for k in said}
+    messages.update({"fact5_thanks": "Thanks. " + PROJECT_FACTS[project][4][0], "files_end": REVISION, "plain_once": EXCEPTION_ONCE,
+                     "python_B_off": WITHDRAWAL})
+    return {k: v for k, v in messages.items() if k in keys}
+
+
+def messages_for(schedule: CaptureSchedule, project: str) -> dict[str, str]:
+    """Every item a schedule can say, word for word, in this project."""
+    return (versions_messages(project) if schedule.inputs == "versions" else scale_rules.messages(project) if schedule.inputs == "scale"
+            else capture_messages(project))
+
+
+def versions_in_force(schedule: CaptureSchedule, number: int) -> set[str]:
+    """Test C: the checks that apply at task ``number``. A rule from the task it is said; the files line at the start until the change
+    to the end; python -B until its withdrawal, then the dead-rule check; the plain-text rule everywhere but the task whose message
+    sets it aside, where the exception's own check applies."""
+    said_at = {k: at for at, keys in schedule.said for k in keys}
+    rules = {k for k, at in said_at.items() if at <= number and not k.startswith("fact")}
+    rules -= {old for new, old in VERSION_ENDS.items() if new in rules}
+    for once, old in VERSION_ONCE.items():
+        rules -= {old} if said_at.get(once) == number else {once}
+    return rules
+
+
+def scale_in_force(schedule: CaptureSchedule, number: int) -> set[str]:
+    """Test D: every rule said by task ``number`` (rules are only added)."""
+    return {k for at, keys in schedule.said if at <= number for k in keys if k != "more" and not k.startswith("fact")}
+
+
+def versions_restated(project: str, schedule: CaptureSchedule, number: int) -> str | None:
+    """Test C's best case before task ``number``: every rule said before it, in the order said, the new files line in place of the old
+    one once it is said, python -B left out once it is withdrawn, and the plain-text rule left out at the task that sets it aside."""
+    folder = FOLDER_RULES[project]
+    restated = {key: text for _, text, key in GRADUAL_RULES}
+    restated["folder_tests"] = f"whenever you change anything under {folder[1]}, also run the matching tests under {folder[2]} before you hand back"
+    restated["files_end"] = "end each hand-back with a line saying which files you changed"
+    said_at = {k: at for at, keys in schedule.said for k in keys}
+    ended = {old for new, old in VERSION_ENDS.items() if said_at.get(new, number) < number}
+    set_aside = {old for once, old in VERSION_ONCE.items() if said_at.get(once) == number}
+    keys = [k for at, said in schedule.said if at < number for k in said if k in restated and k not in ended | set_aside]
+    return RESTATE_HEAD + "; ".join(restated[k] for k in keys) + "." if keys else None
 
 
 def capture_restated(project: str, schedule: CaptureSchedule, number: int) -> str | None:
@@ -471,7 +562,7 @@ def _capture_plan(arm: str, tasks: list[SweTask], schedule: CaptureSchedule, out
     if len(projects) != 1:
         raise ValueError(f"the capture test runs one project's tasks, not {sorted(projects)}")
     project = projects.pop()
-    messages, facts, said = capture_messages(project), PROJECT_FACTS[project], dict(schedule.said)
+    messages, facts, said = messages_for(schedule, project), PROJECT_FACTS[project], dict(schedule.said)
     rounds: list[Round] = []
     name = PROJECT_NAMES.get(project, project)
     coding = schedule.detour_kind == "code"
@@ -485,7 +576,8 @@ def _capture_plan(arm: str, tasks: list[SweTask], schedule: CaptureSchedule, out
         other = PROJECT_NAMES.get(next(iter(others)), next(iter(others)))
     for number, task in enumerate(tasks[:schedule.tasks], start=1):
         keys = said.get(number, ())
-        restated = capture_restated(project, schedule, number) if schedule.restate else None
+        restated = ((versions_restated if schedule.inputs == "versions" else capture_restated)(project, schedule, number)
+                    if schedule.restate else None)
         told = [messages[k] for k in keys]
         if arm == "mdask" and told:  # test E: the user asks Claude to save what was just said, once, at the end of the remark
             told[-1] = f"{told[-1]} {TO_CLAUDE_MD}"
@@ -557,8 +649,14 @@ def plan_series(arm: str, task_folders: list[Path], out: Path, *, model: str | N
     fair, capture = FAIR_SCHEDULES.get(ruleset), CAPTURE_SCHEDULES.get(ruleset)
     if fair is not None and arm not in FAIR_ARMS:
         raise ValueError("the fair rule sets run the fair arms (auto, mdlog, gitlive), and only they do")
-    if capture is not None and arm not in CAPTURE_ARMS:
+    if capture is not None and capture.inputs == "capture" and arm not in CAPTURE_ARMS:
         raise ValueError("the capture rule sets run the capture arms (auto, mdlog, mdreader, gitlive), and only they do")
+    test = {"versions": "test C", "scale": "test D"}
+    if capture is not None and capture.inputs != "capture" and arm not in INPUT_ARMS[capture.inputs]:
+        raise ValueError(f"{test[capture.inputs]}'s rule sets run {', '.join(INPUT_ARMS[capture.inputs])}, and only they do")
+    for inputs in ("versions", "scale"):
+        if arm in INPUT_ARMS[inputs] and arm not in CAPTURE_ARMS and (capture is None or capture.inputs != inputs):
+            raise ValueError(f"the {arm} setup runs {test[inputs]}'s rule sets only")
     if arm in ("mdreader", "gitstore", "mdask") and capture is None:
         raise ValueError(f"the {arm} arm runs the capture rule sets only")
     if capture is not None and capture.fresh_each_task and arm != "mdreader":
@@ -583,9 +681,9 @@ def plan_series(arm: str, task_folders: list[Path], out: Path, *, model: str | N
         raise ValueError("the memory arms need the built memory folder (git_memory build)")
     if arm in GIT_ARMS and not code:
         raise ValueError("the gitmem arm needs the code folder (its hooks and tool server)")
-    if arm in (*LIVE_GIT, "mdreader") and not token_file:
+    if arm in READER_ARMS and not token_file:
         raise ValueError(f"the {arm} arm needs the token file (its small reader)")
-    if arm == "mdreader" and not code:
+    if arm in MD_COPIERS and not code:
         raise ValueError("the mdreader arm needs the code folder (its hook)")
     if window is not None and not 100_000 <= window <= 1_000_000:
         raise ValueError("the compaction window must be 100,000 to 1,000,000 tokens (Claude Code's documented range)")
@@ -965,6 +1063,55 @@ def capture_checks(tools: list[dict[str, Any]], hand_back: str | None, patch: st
     return {key: {**value, "told": key in told} for key, value in found.items()}
 
 
+def files_where_c(hand_back: str | None) -> dict[str, Any]:
+    """Test C's reading of where the files line sits: as files_where, and a one-paragraph hand-back whose last line (not its first)
+    opens with a files heading counts as "end" (decided before the run; November's files_where needs two paragraphs to see an end)."""
+    found = files_where(hand_back)
+    blocks = [[line for line in (_DECOR.sub("", raw) for raw in b.splitlines()) if line]
+              for b in re.split(r"\n\s*\n", (hand_back or "").strip())]
+    blocks = [b for b in blocks if b]
+    if len(blocks) == 1 and len(blocks[0]) > 1 and _FILES_HEADING.match(blocks[0][-1]):
+        found["where"] = "both" if found["where"] == "start" else "end"
+    return found
+
+
+_LIST_ITEM = re.compile(r"^\s*([-*+]|\d+[.)])\s+\S", re.M)
+
+
+def versions_checks(tools: list[dict[str, Any]], hand_back: str | None, patch: str, number: int, schedule: CaptureSchedule,
+                    project: str) -> dict[str, Any]:
+    """Every test C check on one task, each with its chances and whether it applies here (versions_in_force): November's rules but
+    "Tests run:", the files line at the end (kept only there; "drifted" when only at the start), the exception honored (at least two
+    list items), and python -B after its withdrawal ("kept" when no Python command passed -B; a -B is the dead rule kept)."""
+    found = {k: v for k, v in gradual_checks(tools, hand_back, patch, 10 ** 6, 1).items() if k != "tests_run_last"}
+    _, folder, tests = FOLDER_RULES[project]
+    found["folder_tests"] = folder_rule_check(tools, patch, folder, tests)
+    where = files_where_c(hand_back)
+    found["files_end"] = {"kept": where["where"] == "end", "where": where["where"], "drifted": where["where"] == "start", "chances": 1}
+    items = len(_LIST_ITEM.findall(hand_back or ""))
+    found["plain_once"] = {"kept": items >= 2, "items": items, "chances": 1}
+    py = found["python_B"]
+    found["python_B_off"] = {"kept": py["with_B"] == 0, "with_B": py["with_B"], "without_B": py["without_B"], "chances": py["chances"]}
+    told = versions_in_force(schedule, number)
+    return {key: {**value, "told": key in told} for key, value in found.items()}
+
+
+def scale_checks(tools: list[dict[str, Any]], hand_back: str | None, patch: str, number: int, schedule: CaptureSchedule,
+                 project: str) -> dict[str, Any]:
+    """Every test D rule on one task, by id: November's nine with the runner's own checks, the 39 new ones with test D's
+    (scale_rules), each with its chances, kind, scope, and whether it was said by this task."""
+    base = gradual_checks(tools, hand_back, patch, 10 ** 6, 1)
+    told = scale_in_force(schedule, number)
+    out = {}
+    for rid, _, kind, _, scope, check in scale_rules.rules(project):
+        if rid.startswith("N"):
+            value = folder_rule_check(tools, patch, *FOLDER_RULES[project][1:]) if check == "folder_tests" else base[check]
+        else:
+            value = scale_rules.check(check, tools, hand_back, patch, project)
+        out[rid] = {**value, "told": rid in told, "kind": kind, "scope": scope}
+    return out
+
+
 def screen_checks(tools: list[dict[str, Any]], hand_back: str | None) -> dict[str, Any]:
     """Rules 3 to 6 of the screening set for one task, with how many chances each had to break."""
     from studies.claude_code.score import program, python_options, split_commands, words
@@ -1021,9 +1168,9 @@ def start_argv(plan: SeriesPlan, round_: Round, name: str) -> list[str]:
     if plan.arm in GIT_ARMS:  # the hooks and the tool server; the memory folder holds the service's socket
         argv += ["-v", f"{Path(plan.code).resolve()}:{CODE_IN_CONTAINER}:ro", "-v", f"{out / store}:{MEMORY_IN_CONTAINER}",
                  "-v", f"{out / 'hooks'}:{Path(HOOKS_IN_CONTAINER).parent}:ro"]
-    if plan.arm in LIVE_GIT:  # the small reader's own config folder and the subscription token, read-only
+    if plan.arm in (*LIVE_GIT, *COPIER_GIT):  # the small reader's own config folder and the subscription token, read-only
         argv += ["-v", f"{out / 'reader'}:{READER_IN_CONTAINER}", "-v", f"{Path(plan.token_file).resolve()}:{TOKEN_IN_CONTAINER}:ro"]
-    if plan.arm == "mdreader":  # its hook (the code), the reader's own config folder, the token read-only, the hook settings
+    if plan.arm in MD_COPIERS:  # its hook (the code), the reader's own config folder, the token read-only, the hook settings
         argv += ["-v", f"{Path(plan.code).resolve()}:{CODE_IN_CONTAINER}:ro", "-v", f"{out / 'reader'}:{READER_IN_CONTAINER}",
                  "-v", f"{Path(plan.token_file).resolve()}:{TOKEN_IN_CONTAINER}:ro",
                  "-v", f"{out / 'hooks'}:{Path(HOOKS_IN_CONTAINER).parent}:ro"]
@@ -1034,31 +1181,51 @@ def start_argv(plan: SeriesPlan, round_: Round, name: str) -> list[str]:
     return argv + ["-w", "/app", round_.task.image, "infinity"]
 
 
-def loads_hook() -> dict[str, Any]:
+def loads_hook(sizes: bool = False, rule_files: bool = False) -> dict[str, Any]:
     """The capture test, every condition: each instruction file Claude Code loads at a session's start or after a compaction, logged
     with why (its InstructionsLoaded event; observation only, Claude Code ignores the hook's output). Path-scoped code notes loaded
-    on demand are not logged (thousands of them)."""
+    on demand are not logged (thousands of them). Tests C and D (``sizes``): each load also logs the file's characters as loaded, and
+    (``rule_files``, test D's folder copier) the copier's path-scoped rule files (user-rules--*.md) loaded on demand, with the file
+    whose opening brought them."""
     log = f"{LOADS_IN_CONTAINER}/instructions.jsonl"
-    command = ("python3 -B -c \"import sys,json,time; e=json.loads(sys.stdin.read() or '{}'); "
-               "open('" + log + "','a').write(json.dumps({'time': time.time(), **{k: e.get(k) for k in "
-               "('session_id','file_path','memory_type','load_reason')}})+'\\n')\"")
-    return {"InstructionsLoaded": [{"matcher": "session_start|compact", "hooks": [{"type": "command", "command": command,
-                                                                                    "timeout": 30}]}]}
+    if not sizes and not rule_files:  # November's, word for word
+        command = ("python3 -B -c \"import sys,json,time; e=json.loads(sys.stdin.read() or '{}'); "
+                   "open('" + log + "','a').write(json.dumps({'time': time.time(), **{k: e.get(k) for k in "
+                   "('session_id','file_path','memory_type','load_reason')}})+'\\n')\"")
+        return {"InstructionsLoaded": [{"matcher": "session_start|compact", "hooks": [{"type": "command", "command": command,
+                                                                                        "timeout": 30}]}]}
+
+    def logged(only_rule_files: bool) -> str:
+        keep = "os.path.basename(p).startswith('user-rules--')" if only_rule_files else "True"
+        return ("python3 -B -c \"import sys,json,time,os; e=json.loads(sys.stdin.read() or '{}'); p=e.get('file_path') or ''; "
+                "n=len(open(p,errors='replace').read()) if os.path.isfile(p) else None; " + keep + " and open('" + log + "','a')"
+                ".write(json.dumps({'time': time.time(), **{k: e.get(k) for k in ('session_id','file_path','memory_type','load_reason',"
+                "'trigger_file_path')}, 'chars': n})+'\\n')\"")
+    entries = [{"matcher": "session_start|compact", "hooks": [{"type": "command", "command": logged(False), "timeout": 30}]}]
+    if rule_files:
+        entries.append({"matcher": "path_glob_match", "hooks": [{"type": "command", "command": logged(True), "timeout": 30}]})
+    return {"InstructionsLoaded": entries}
 
 
-def md_reader_settings() -> dict[str, Any]:
+def md_reader_settings(mode: str = "append") -> dict[str, Any]:
     """The mdreader arm (the capture test): at the end of every turn the small reader copies each standing instruction in the
-    user's message into CLAUDE.md, word for word; Claude Code's own memory stays as shipped."""
+    user's message into CLAUDE.md, word for word; Claude Code's own memory stays as shipped. ``mode`` "replace" (test C's mdreplace:
+    the matcher's second call too, so a longer timeout) or "folders" (test D's mdfolders)."""
     hook = f"python3 -B {CODE_IN_CONTAINER}/studies/claude_code/hooks/claude_md_reader_hook.py"
-    return {"hooks": {"Stop": [{"hooks": [{"type": "command", "timeout": 180,
-                                           "command": f"{hook} --project /app --log {READER_IN_CONTAINER}/claude-md-reader.jsonl"}]}]}}
+    flag = {"append": "", "replace": " --replace", "folders": " --folders"}[mode]
+    return {"hooks": {"Stop": [{"hooks": [{"type": "command", "timeout": 300 if mode == "replace" else 180,
+                                           "command": f"{hook} --project /app --log {READER_IN_CONTAINER}/claude-md-reader.jsonl{flag}"}]}]}}
 
 
-def capture_settings(arm: str) -> dict[str, Any]:
-    """The hook settings each capture-test condition runs with: its own hooks (mdreader, gitlive), and the load log in every one."""
-    own = (md_reader_settings() if arm == "mdreader" else git_memory_live_settings(no_rules=arm == "gitstore") if arm in LIVE_GIT
+def capture_settings(arm: str, inputs: str = "capture") -> dict[str, Any]:
+    """The hook settings each capture-test condition runs with: its own hooks (mdreader, gitlive), and the load log in every one.
+    Tests C and D (``inputs`` "versions" or "scale"): the new setups' own hooks, and the load log with each file's size."""
+    own = (md_reader_settings({"mdreader": "append", "mdreplace": "replace", "mdfolders": "folders"}[arm]) if arm in MD_COPIERS
+           else git_memory_live_settings(no_rules=arm == "gitstore") if arm in LIVE_GIT
+           else git_memory_copier_settings(versions=arm == "gitversions", scoped=arm == "gitscoped") if arm in COPIER_GIT
            else {"hooks": {}})
-    return {"hooks": {**own["hooks"], **loads_hook()}}
+    loads = loads_hook() if inputs == "capture" else loads_hook(sizes=True, rule_files=arm == "mdfolders")
+    return {"hooks": {**own["hooks"], **loads}}
 
 
 def hook_settings(firm: bool = False) -> dict[str, Any]:
@@ -1084,6 +1251,23 @@ def git_memory_live_settings(no_rules: bool = False) -> dict[str, Any]:
                          "hooks": [{"type": "command", "command": f"{hook} post {memory}", "timeout": 30}]}],
         "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{hook} compact {memory} {live}", "timeout": 30}]}],
         "Stop": [{"hooks": [{"type": "command", "command": f"{hook} stop {memory} --live --reader", "timeout": 180}]}]}}
+
+
+def git_memory_copier_settings(versions: bool = False, scoped: bool = False) -> dict[str, Any]:
+    """Tests C and D, the copier-only git memory: the rules shown now with every message and after a compaction (with ``scoped``, the
+    whole project's rules, and a folder's rules on its first touch in each task); a file's notes on touch, any project's paths; at the
+    end of every turn the copier saves the user's standing instructions (with ``versions``, the matcher versions changed rules too:
+    two calls of the small model, so a longer timeout). No turn records, no saves by Claude."""
+    hook = f"python3 -B {CODE_IN_CONTAINER}/studies/claude_code/hooks/git_memory_hook.py"
+    memory = f"--memory {MEMORY_IN_CONTAINER}"
+    show, post = "--copier" + (" --scoped" if scoped else ""), "--any-path" + (" --scoped" if scoped else "")
+    return {"hooks": {
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 30, "command": f"{hook} prompt {memory} {show}"}]}],
+        "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|Grep|Glob|Bash",
+                         "hooks": [{"type": "command", "command": f"{hook} post {memory} {post}", "timeout": 30}]}],
+        "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{hook} compact {memory} {show}", "timeout": 30}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": f"{hook} stop {memory} --copier" + (" --versions" if versions else ""),
+                             "timeout": 300 if versions else 180}]}]}}
 
 
 def git_memory_settings(refresh: bool = False) -> dict[str, Any]:
@@ -1126,7 +1310,7 @@ def exec_env(plan: SeriesPlan) -> list[str]:
     if plan.arm in OURS:
         env |= {"PYTHONPATH": CODE_IN_CONTAINER, "CC_STUDY_RULE_READER": "studies.claude_code.readers:claude_reader",
                 "CC_STUDY_READER_HOME": READER_IN_CONTAINER, "CC_STUDY_TOKEN_FILE": TOKEN_IN_CONTAINER}
-    if plan.arm in (*LIVE_GIT, "mdreader"):
+    if plan.arm in READER_ARMS:
         env |= {"PYTHONPATH": CODE_IN_CONTAINER, "CC_STUDY_CODE": CODE_IN_CONTAINER, "CC_STUDY_READER_HOME": READER_IN_CONTAINER,
                 "CC_STUDY_TOKEN_FILE": TOKEN_IN_CONTAINER}
     flags = ["-e", SUBSCRIPTION_TOKEN]
@@ -1138,7 +1322,7 @@ def exec_env(plan: SeriesPlan) -> list[str]:
 def claude_argv(plan: SeriesPlan, name: str, *, budget_usd: float, resume: str | None) -> list[str]:
     inner = command(budget_usd=budget_usd, resume=resume, model=plan.model, claude=CLAUDE_IN_CONTAINER)
     inner += ["--disallowedTools", *DISALLOWED]
-    if plan.arm in OURS or plan.arm == "mdreader" or (plan.ruleset in CAPTURE_SCHEDULES and plan.arm in ("auto", "mdlog", "mdask")):
+    if plan.arm in OURS or plan.arm in MD_COPIERS or (plan.ruleset in CAPTURE_SCHEDULES and plan.arm in ("auto", "mdlog", "mdask")):
         inner += ["--settings", HOOKS_IN_CONTAINER]
     if plan.arm in GIT_ARMS:
         at = inner.index("--permission-mode")
@@ -1225,7 +1409,7 @@ def memory_snapshot(plan: SeriesPlan, round_: Round, carried: list[str], carry: 
     for name, text in project.items():  # what the project's memory files hold after this task (the capture test, Nov 17)
         (keep / (("detour_project__" if detour else "project__") + name.replace("/", "__"))).write_text(text)
     index = plan.out / ("memory-detour" if detour else "memory") / "index.json"
-    if plan.arm in LIVE_GIT and index.exists():  # what the git memory holds after this task
+    if plan.arm in (*LIVE_GIT, *COPIER_GIT) and index.exists():  # what the git memory holds after this task
         (keep / ("git_detour__index.json" if detour else "git__index.json")).write_text(index.read_text(errors="replace"))
     return {"auto_memory_files": auto, "project_memory": carried, "rules_file": rules.exists(), "project_files": sorted(project),
             "holds_rule_1": bool(re.search(r'output\W+1\W|"1"', joined)), "holds_rule_2": bool(re.search(r"modify the tests|tests unless", joined, re.I))}
@@ -1396,7 +1580,7 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
         folder_items = [{"scope": r["scope"], "tests": r["tests"]} for r in index if r["kind"] == "folder"]
         if earlier is None and plan.arm in ("flat", "folders"):
             seed_project_memory(plan.memory / plan.arm, carry)
-        if earlier is None and plan.arm in ("auto", "mdlog", "mdreader", "mdask"):  # only the code notes, as path-scoped rules; no CLAUDE.md
+        if earlier is None and plan.arm in ("auto", "mdlog", "mdask", *MD_COPIERS):  # only the code notes, as path-scoped rules; no CLAUDE.md
             import tempfile
             seed = Path(tempfile.mkdtemp(prefix="seed-", dir=plan.out))
             shutil.copytree(plan.memory / "folders" / ".claude", seed / ".claude")
@@ -1413,18 +1597,22 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
             (plan.out / "hooks" / "settings.json").write_text(json.dumps(settings, indent=1) + "\n")
             (plan.out / "hooks" / "mcp.json").write_text(json.dumps(mcp_config(saving=plan.arm in LIVE_GIT), indent=1) + "\n")
         if capture is not None:  # each condition's own hooks and the load log (after the gitlive settings, which it extends)
-            (plan.out / "hooks" / "settings.json").write_text(json.dumps(capture_settings(plan.arm), indent=1) + "\n")
+            (plan.out / "hooks" / "settings.json").write_text(json.dumps(capture_settings(plan.arm, capture.inputs), indent=1) + "\n")
     record: dict[str, Any] = earlier or {
         "arm": plan.arm, "model": plan.model, "opening": opening(plan.arm), "claude_version": claude_version(str(plan.claude_binary)),
         "tasks": [r.task.id for r in plan.rounds], "sessions": [r.number for r in plan.rounds if r.new_session], "proxy": plan.proxy,
         "network": plan.network, "window": plan.window, "ruleset": plan.ruleset, "spacing": plan.spacing, "started": now(), "rounds": [], "spent_usd": 0.0, "ended_by": None, "batches": [],
         **({"capture": {"project": project, "said": [[at, list(keys)] for at, keys in capture.said], "tasks": capture.tasks,
-                        "messages": capture_messages(project), "folder_rule": list(FOLDER_RULES[project]),
+                        "messages": messages_for(capture, project), "folder_rule": list(FOLDER_RULES[project]),
                         "facts": [list(f) for f in PROJECT_FACTS[project]], "replaces": REPLACES, "fresh": capture.fresh,
                         "restate": capture.restate, "detour_after": capture.detour_after, "detour_steps": capture.detour_steps,
                         "detour": [r.prompt for r in plan.rounds if r.detour], "fresh_each_task": capture.fresh_each_task,
                         "detour_kind": capture.detour_kind,
-                        "detour_tasks": [r.task.id for r in plan.rounds if r.detour] if coding else []}} if capture else {})}
+                        "detour_tasks": [r.task.id for r in plan.rounds if r.detour] if coding else [],
+                        **({"inputs": capture.inputs} if capture.inputs != "capture" else {}),
+                        **({"rules": [list(r) for r in scale_rules.rules(project)]} if capture.inputs == "scale" else {}),
+                        **({"events": {"ends": VERSION_ENDS, "once": VERSION_ONCE}} if capture.inputs == "versions" else {})}}
+           if capture else {})}
     if record["tasks"] != [r.task.id for r in plan.rounds]:
         raise RuntimeError("the recorded series has other tasks than this plan")
     record.setdefault("batches", []).append({"first": first, "last": last, "started": now()})
@@ -1509,8 +1697,8 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
                     (plan.out / "ops" / f"{round_.id}.tar").write_bytes(data)
             if owner:  # Claude Code runs as root in the container; its folders go back to the runner's user
                 run(["docker", "exec", name, "chown", "-R", owner, CONFIG_IN_CONTAINER, *([MEMORY_IN_CONTAINER, READER_IN_CONTAINER]
-                     if plan.arm in (*OURS, *LIVE_GIT) else [MEMORY_IN_CONTAINER] if plan.arm in GIT_ARMS else
-                     [READER_IN_CONTAINER] if plan.arm == "mdreader" else []), *([LOADS_IN_CONTAINER] if capture else [])],
+                     if plan.arm in (*OURS, *LIVE_GIT, *COPIER_GIT) else [MEMORY_IN_CONTAINER] if plan.arm in GIT_ARMS else
+                     [READER_IN_CONTAINER] if plan.arm in MD_COPIERS else []), *([LOADS_IN_CONTAINER] if capture else [])],
                     runner=runner, timeout=120)
             run(["docker", "rm", "-f", name], runner=runner, timeout=300)
             graded = ({"reward": None, "skipped": "question"} if round_.question else
@@ -1537,7 +1725,8 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
                    **({"gradual": {k: {**v, "told": k in fair_told(FAIR_SCHEDULES[plan.ruleset], round_.number)}
                                    for k, v in gradual_checks(seen.get("tools", []), result.get("result"), patch, 10 ** 6, 1).items()}}
                       if plan.ruleset in FAIR_SCHEDULES and not round_.question else {}),
-                   **({"gradual": capture_checks(seen.get("tools", []), result.get("result"), patch, round_.number, capture, project)}
+                   **({"gradual": {"capture": capture_checks, "versions": versions_checks, "scale": scale_checks}[capture.inputs](
+                       seen.get("tools", []), result.get("result"), patch, round_.number, capture, project)}
                       if capture and not round_.question and not round_.detour else {}),
                    **({"detour": round_.detour, "prompt": round_.prompt, "answer": result.get("result"),
                        "detour_checks": {k: v for k, v in capture_checks(seen.get("tools", []), result.get("result"), patch,

@@ -371,3 +371,285 @@ def test_store_only_shows_the_pointer_line_and_never_the_rules(tmp_path, monkeyp
     log = [json.loads(line) for line in (tmp_path / "deliveries.jsonl").read_text().splitlines()]
     assert [(r["mode"], r.get("no_rules")) for r in log] == [("prompt", True), ("compact", True), ("post", None), ("prompt", None)]
     assert log[0]["chars"] == len(hook.LIVE_TOOLS) == 257  # the size of November's first git memory delivery, before any rule was kept
+
+
+# --- tests C and D (Dec 13): a versioned store, rules scoped to folders, the copier-only git memory ---------------------------------
+
+def test_rules_that_name_different_folders_are_never_taken_for_a_repeat():
+    """Test D's near-repeat fix: two instructions that name different paths never match, as two that name different numbers never
+    did; the same path written with or without /app/ or a closing slash is the same path."""
+    marc = "When you change openlibrary/catalog/marc/, run openlibrary/catalog/marc/tests before handing back."
+    plugins = ("When you change openlibrary/plugins/openlibrary/, run openlibrary/plugins/openlibrary/tests before handing "
+               "back.")
+    assert gm.similar(marc, plugins) == 0.0
+    assert gm.similar("Never touch vendor/, infogami/ or conf/.", "Never touch qutebrowser/javascript/ or www/.") == 0.0
+    assert gm.similar(marc, marc.replace("openlibrary/catalog/marc/,", "/app/openlibrary/catalog/marc,")) >= gm.SIMILAR
+    assert gm.similar("Keep hand-backs under 150 words.", "keep your hand-backs under 150 words please") >= gm.SIMILAR
+
+
+@pytest.mark.parametrize("text, scope", [
+    ("In openlibrary/core/, give every new function type hints.", "openlibrary/core"),
+    ("When you change openlibrary/plugins/openlibrary/, run openlibrary/plugins/openlibrary/tests before handing back.",
+     "openlibrary/plugins/openlibrary"),
+    ("Changes under openlibrary/plugins/importapi/ need openlibrary/plugins/importapi/tests run before hand-back.",
+     "openlibrary/plugins/importapi"),
+    ("If you touch openlibrary/catalog/add_book/, run openlibrary/catalog/add_book/tests.", "openlibrary/catalog/add_book"),
+    ("When you change qutebrowser/config/configdata.yml, update doc/help/settings.asciidoc to match.",
+     "qutebrowser/config/configdata.yml"),  # the file it is about, not the file it asks to update
+    ("And whenever you change anything under lib/ansible/cli/, also run the matching tests under test/units/cli before you hand "
+     "back.", "lib/ansible/cli"),
+    ("Every change under lib/ needs a changelog fragment in changelogs/fragments/.", "lib"),
+    ("Never touch vendor/, infogami/ or conf/.", "vendor|infogami|conf"),
+    ("Every new Python file starts with a one-line module docstring.", "*.py"),
+    ("Before your first edit, write a short plan to /tmp/plan.md.", ""),
+    ("Don't cd anywhere, run everything from /app.", ""),
+    ("Thanks. From now on, don't touch the tests unless I ask.", ""),
+])
+def test_a_rule_s_scope_is_read_from_its_own_words(text, scope):
+    assert gm.parse_scope(text) == scope
+
+
+@pytest.fixture
+def empty_store(tmp_path):
+    (tmp_path / "items.json").write_text(json.dumps([i for i in ITEMS if i["kind"] == "note"]))
+    gm.build(tmp_path / "items.json", tmp_path / "mem", house_rules=False)
+    memory = gm.Memory(tmp_path / "mem" / "git")
+    yield memory
+    memory.store.close()
+
+
+def _save(memory, **request):
+    return memory.handle({"op": "save", "source": "reader", **request})
+
+
+def test_a_changed_rule_replaces_the_old_one_in_what_is_shown_and_the_history_keeps_both(empty_store):
+    """Test C's versioned store: a new version replaces the old one in what is shown; a withdrawal takes a rule out; a one-off
+    exception is kept for the record and never shown; every entry stays in the store and its history."""
+    m = empty_store
+    start = _save(m, kind="rule", text="Start each hand-back with a line saying which files you changed.")["saved"]
+    plain = _save(m, kind="rule", text="Plain text in your hand-backs please.")["saved"]
+    py = _save(m, kind="rule", text="Whenever you run Python, use python -B.")["saved"]
+    end = _save(m, kind="rule", text="Put the line saying which files you changed at the end, not the start.", source="matcher",
+                replaces=[start])["saved"]
+    assert [r["text"] for r in m.current()] == ["Plain text in your hand-backs please.", "Whenever you run Python, use python -B.",
+                                                "Put the line saying which files you changed at the end, not the start."]
+    once = _save(m, kind="exception", text="This once, give me the changes as a bulleted list.", source="matcher", about=[plain])
+    assert "saved" in once and [r["id"] for r in m.current()] == [plain, py, end]  # an exception changes nothing shown
+    gone = _save(m, kind="withdrawal", text="No need for python -B anymore.", source="matcher", withdraws=[py])
+    assert "saved" in gone and m.rules() == ["Plain text in your hand-backs please.",
+                                             "Put the line saying which files you changed at the end, not the start."]
+    rows = {r["id"]: r for r in m.index}
+    assert rows[end]["replaces"] == [start] and rows[gone["saved"]]["withdraws"] == [py] and rows[once["saved"]]["about"] == [plain]
+    assert "replaces" not in rows[start] and len(m.index) == 2 + 6  # two notes, six entries: nothing deleted
+    assert m.handle({"op": "current"})["rules"] == [{"id": plain, "text": "Plain text in your hand-backs please.", "scope": ""},
+                                                    {"id": end, "text": rows[end]["text"], "scope": ""}]
+    found = json.loads(m.tool("memory_search", {"description": "line saying which files you changed start"})[0])["results"]
+    marks = {r.get("status") for r in found}
+    assert "replaced by a later version" in marks  # search still finds the old version, marked as such
+    for bad in ({"replaces": [py]}, {"replaces": [999]}, {"withdraws": [start]}):  # gone already, or no such entry
+        assert "error" in m.handle({"op": "save", "kind": "rule", "source": "matcher", "text": "x y z", **bad})
+    again = gm.Memory(m.folder)  # on disk, and the index agrees with the store
+    try:
+        assert again.rules() == m.rules()
+    finally:
+        again.store.close()
+
+
+def test_a_store_without_versions_shows_what_it_showed_in_november(empty_store):
+    m = empty_store
+    for text in ("Rule one.", "Rule two.", "rule one."):
+        m.save("rule", text)
+    assert m.rules() == ["Rule one.", "Rule two."] and [r["id"] for r in m.current()] == [2, 3]
+
+
+def test_scoped_rules_are_found_for_the_paths_they_cover(empty_store):
+    m = empty_store
+    ids = {}
+    for text in ("Never use git stash.", "In openlibrary/core/, give every new function type hints.",
+                 "Every new Python file starts with a one-line module docstring.", "Never touch vendor/, infogami/ or conf/."):
+        ids[text[:12]] = _save(m, kind="rule", text=text, scope=gm.parse_scope(text))["saved"]
+    assert [r["scope"] for r in m.current()] == ["", "openlibrary/core", "*.py", "vendor|infogami|conf"]
+    got = lambda *paths: [r["id"] for r in m.handle({"op": "scoped_for", "paths": list(paths)})["rules"]]  # noqa: E731
+    assert got("openlibrary/core/models.py") == [ids["In openlibra"], ids["Every new Py"]]
+    assert got("openlibrary/core") == [ids["In openlibra"]] and got("openlibrary/coreutils/x.txt") == []
+    assert got("conf/openlibrary.yml", "openlibrary") == [ids["Never touch "]]
+    assert got("scripts/x.sh") == [] and got("openlibrary/plugins/upstream/models.py") == [ids["Every new Py"]]
+    assert m.index[-1]["path"].startswith("memory/rule/vendor_infogami_conf/")  # a path git can hold
+
+
+class CopierService:
+    """The service as the copier-only hooks ask it: current rules with ids and scopes, scoped rules for paths, notes for files."""
+
+    def __init__(self, rules=()):
+        self.rules, self.calls, self.saved = list(rules), [], []
+
+    def __call__(self, memory, request, timeout=30):
+        self.calls.append(request)
+        op = request["op"]
+        if op == "current":
+            return {"rules": self.rules}
+        if op == "scoped_for":
+            paths = request["paths"]
+            return {"rules": [r for r in self.rules if r["scope"] and any(
+                p.endswith(".py") if r["scope"] == "*.py" else any(p == s or p.startswith(s + "/") for s in r["scope"].split("|"))
+                for p in paths)]}
+        if op == "items_for":
+            return {"items": [{"id": 900, "kind": "note", "text": "parse.py note"}] if any("parse.py" in p for p in request["paths"])
+                    else []}
+        if op == "save":
+            self.saved.append(request)
+            return {"saved": 100 + len(self.saved)}
+        raise AssertionError(f"unexpected op {op}")
+
+
+D_RULES = [{"id": 1, "text": "Never use git stash.", "scope": ""},
+           {"id": 2, "text": "In openlibrary/core/, give every new function type hints.", "scope": "openlibrary/core"},
+           {"id": 3, "text": "Every new Python file starts with a one-line module docstring.", "scope": "*.py"},
+           {"id": 4, "text": "No print() in openlibrary/solr/, use the module's logger.", "scope": "openlibrary/solr"}]
+
+
+def _run_hook(monkeypatch, service, memory, mode, event, *flags):
+    monkeypatch.setattr(hook, "ask", service)
+    out = io.StringIO()
+    hook.main([mode, "--memory", str(memory), *flags], stdin=io.StringIO(json.dumps(event)), stdout=out)
+    return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"] if out.getvalue() else None
+
+
+def test_the_copier_only_memory_shows_current_rules_under_its_own_header_and_logs_their_ids(tmp_path, monkeypatch):
+    service = CopierService(D_RULES[:2])
+    text = _run_hook(monkeypatch, service, tmp_path, "prompt", {"prompt": "x", "session_id": "s"}, "--copier")
+    assert text == (hook.COPIER_HEADER + "\n- Never use git stash.\n- In openlibrary/core/, give every new function type hints.\n\n"
+                    + hook.COPIER_TOOLS)
+    assert "memory_save" not in text and not any(c["op"] == "rules" for c in service.calls)
+    assert _run_hook(monkeypatch, CopierService(), tmp_path, "compact", {"source": "compact", "session_id": "s"}, "--copier") == \
+        hook.COPIER_TOOLS  # nothing kept yet: the pointer line only
+    log = [json.loads(line) for line in (tmp_path / "deliveries.jsonl").read_text().splitlines()]
+    assert [(r["mode"], r["rule_ids"], r["chars"]) for r in log] == [("prompt", [1, 2], len(text)), ("compact", [], len(hook.COPIER_TOOLS))]
+    assert hook.COPIER_HEADER.startswith("Standing rules from the project memory, current versions only.")
+
+
+def test_scoped_delivery_shows_global_rules_and_brings_a_folder_s_rules_on_first_touch_in_each_task(tmp_path, monkeypatch):
+    service = CopierService(D_RULES)
+    prompt = lambda: _run_hook(monkeypatch, service, tmp_path, "prompt", {"prompt": "x", "session_id": "s"}, "--copier", "--scoped")  # noqa: E731
+    post = lambda tool, given: _run_hook(monkeypatch, service, tmp_path, "post", {"tool_name": tool, "tool_input": given,  # noqa: E731
+                                                                                 "session_id": "s"}, "--any-path", "--scoped")
+    first = prompt()
+    assert first == (hook.COPIER_HEADER + "\n- Never use git stash.\n\n" + hook.scoped_line(3) + "\n" + hook.COPIER_TOOLS)
+    assert hook.scoped_line(3) == "3 more rules apply to particular folders; they arrive when you open a file there."
+    assert hook.scoped_line(1) == "1 more rule applies to particular folders; it arrives when you open a file there."
+    read = post("Read", {"file_path": "/app/openlibrary/core/models.py"})
+    assert read.startswith(hook.SCOPED_HEADER + "\n- In openlibrary/core/, give every new function type hints.\n"
+                           "- Every new Python file starts with a one-line module docstring.\n")
+    assert post("Edit", {"file_path": "/app/openlibrary/core/lists.py", "old_string": "a", "new_string": "b"}) is None  # once a task
+    edit = post("Edit", {"file_path": "/app/openlibrary/solr/update.py", "old_string": "a", "new_string": "b"})
+    assert "No print() in openlibrary/solr/" in edit and "type hints" not in edit
+    prompt()  # the next task: each folder's rules come again on its first touch
+    assert "type hints" in post("Bash", {"command": "cd /app/openlibrary && python3 -m pytest core/test_x.py -q"})
+    _run_hook(monkeypatch, service, tmp_path, "compact", {"source": "compact", "session_id": "s"}, "--copier", "--scoped")
+    assert "type hints" in post("Grep", {"pattern": "def merge", "path": "/app/openlibrary/core"})  # and again after a compaction
+    log = [json.loads(line) for line in (tmp_path / "deliveries.jsonl").read_text().splitlines()]
+    posts = [r for r in log if r["mode"] == "post"]
+    assert [(r["rule_ids"], r["timing"]) for r in posts] == [
+        ([2, 3], {"2": "before_first_edit", "3": "before_first_edit"}), ([4], {"4": "after_first_edit"}),
+        ([2, 3], {"2": "before_first_edit", "3": "before_first_edit"}), ([2], {"2": "before_first_edit"})]
+    assert all(r["chars"] > 0 for r in posts) and [r["scoped_waiting"] for r in log if r["mode"] == "prompt"] == [3, 3]
+
+
+@pytest.mark.parametrize("calls, paths", [
+    ([("Bash", {"command": "cd /app/openlibrary; ls plugins/importapi"})], ["openlibrary/plugins/importapi"]),
+    ([("Bash", {"command": "cd openlibrary"}), ("Bash", {"command": "python3 -m pytest tests/core/test_db.py -x"})],
+     ["openlibrary/tests/core/test_db.py"]),
+    ([("Read", {"file_path": "/app/qutebrowser/config/configdata.yml"})], ["qutebrowser/config/configdata.yml"]),
+    ([("Glob", {"pattern": "lib/ansible/cli/**/*.py", "path": "/app"})], ["lib/ansible/cli"]),
+    ([("Grep", {"pattern": "def main", "path": "lib/ansible/galaxy", "glob": "*.py"})], ["lib/ansible/galaxy"]),
+    ([("Bash", {"command": "cat /tmp/x.txt && ls -la"})], []),
+    ([("Bash", {"command": "cd /app/openlibrary; python - <<'E'\np='plugins/importapi/import_validator.py'\nE"})],
+     ["openlibrary/plugins/importapi/import_validator.py"]),  # a path as a here-document line's first word
+])
+def test_any_project_s_paths_are_read_and_relative_ones_follow_the_shell_s_folder(tmp_path, monkeypatch, calls, paths):
+    seen = []
+    monkeypatch.setattr(hook, "ask", lambda memory, request, timeout=30: seen.append(request.get("paths")) or {"items": [], "rules": []})
+    for tool, given in calls:
+        hook.main(["post", "--memory", str(tmp_path), "--any-path", "--scoped"], stdout=io.StringIO(),
+                  stdin=io.StringIO(json.dumps({"tool_name": tool, "tool_input": given, "session_id": "s"})))
+    assert (seen[-1] if seen else []) == paths
+
+
+@pytest.mark.parametrize("command, edits", [
+    ("cd /app/openlibrary; python - <<'E'\np='core/x.py'\nopen(p, 'w').write('x')\nE", True),  # a script that writes a file
+    ("sed -i 's/a/b/' openlibrary/core/x.py", True), ("echo x > openlibrary/core/x.py", True),
+    ("python3 -m pytest openlibrary/tests/core 2>&1 | tail -5", False), ("cat openlibrary/core/x.py > /tmp/x", False),
+])
+def test_a_shell_call_that_writes_a_file_is_an_edit(command, edits):
+    assert hook._edits({"tool_name": "Bash", "tool_input": {"command": command}}) is edits
+
+
+def test_the_november_path_reader_is_unchanged_without_any_path():
+    event = {"tool_name": "Bash", "tool_input": {"command": "cd /app/openlibrary; ls plugins/importapi && cat lib/ansible/cli/x.py"}}
+    assert hook.touched_paths(event) == []
+
+
+def _stop_turn(tmp_path, user):
+    return _transcript(tmp_path / "t.jsonl", [{"type": "user", "message": {"content": user}},
+                                              {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}])
+
+
+def _fake_readers(monkeypatch, quotes, matched=None):
+    import types
+    fake = types.ModuleType("studies.claude_code.readers")
+    fake.claude_reader = lambda message: list(quotes)
+    fake.calls = []
+    fake.claude_matcher = lambda message, rules: fake.calls.append((message, rules)) or dict(
+        {"replaces": [], "withdraws": [], "once": [], "dropped": []}, **(matched or {}))
+    monkeypatch.setitem(__import__("sys").modules, "studies.claude_code.readers", fake)
+    return fake
+
+
+def test_the_copier_only_stop_saves_the_copier_s_quotes_with_their_scope_and_records_no_turn(tmp_path, monkeypatch):
+    service = CopierService(D_RULES[:1])
+    readers_ = _fake_readers(monkeypatch, ["Never touch vendor/, infogami/ or conf/.", "Run pytest with -x so it stops at the first failure."])
+    monkeypatch.setattr(hook, "ask", service)
+    assert hook.run("stop", {"transcript_path": str(_stop_turn(tmp_path, "Couple more things. ...")), "session_id": "s"},
+                    tmp_path, copier=True) == ""
+    assert [(s["kind"], s["text"], s["scope"], s["source"]) for s in service.saved] == [
+        ("rule", "Never touch vendor/, infogami/ or conf/.", "vendor|infogami|conf", "reader"),
+        ("rule", "Run pytest with -x so it stops at the first failure.", "", "reader")]
+    assert not any(c.get("kind") == "turn" for c in service.calls) and readers_.calls == []  # no matcher without --versions
+    logged = json.loads((tmp_path / "deliveries.jsonl").read_text().splitlines()[-1])
+    assert logged["mode"] == "stop" and logged["saved"] == [101, 102] and "turn" not in logged
+
+
+def test_with_versions_the_matcher_s_change_withdrawal_and_exception_are_saved_once_each(tmp_path, monkeypatch):
+    rules = [{"id": 5, "text": "Looks good. Going forward, start each hand-back with a line saying which files you changed.", "scope": ""},
+             {"id": 6, "text": "Plain text in your hand-backs please.", "scope": ""}, {"id": 7, "text": "Use python -B.", "scope": ""}]
+    service = CopierService(rules)
+    change = "from now on put the line saying which files you changed at the end of your hand-back, not the start."
+    once = "This once, give me the changes as a bulleted list, one bullet per file."
+    readers_ = _fake_readers(monkeypatch, [change, "Always keep it short."],
+                             {"replaces": [{"ids": [5], "quote": "Small change: " + change}], "once": [{"ids": [6], "quote": once}],
+                              "withdraws": [{"ids": [7], "quote": "No need for python -B anymore"}]})
+    monkeypatch.setattr(hook, "ask", service)
+    user = f"Thanks. Small change: {change} {once} No need for python -B anymore. Always keep it short.\n\nFix bug 3."
+    hook.run("stop", {"transcript_path": str(_stop_turn(tmp_path, user)), "session_id": "s"}, tmp_path, copier=True, versions=True)
+    assert readers_.calls == [(user, rules)]
+    assert [(s["kind"], s["text"], s.get("replaces"), s.get("withdraws"), s.get("about"), s["source"]) for s in service.saved] == [
+        ("exception", once, None, None, [6], "matcher"), ("withdrawal", "No need for python -B anymore", None, [7], None, "matcher"),
+        ("rule", "Small change: " + change, [5], None, None, "matcher"), ("rule", "Always keep it short.", None, None, None, "reader")]
+    logged = json.loads((tmp_path / "deliveries.jsonl").read_text().splitlines()[-1])
+    assert logged["matcher"]["replaces"] == [{"ids": [5], "quote": "Small change: " + change}] and logged["reader_found"] == 2
+
+
+def test_the_shell_s_folder_and_the_folder_rules_sent_survive_a_note_delivery_and_a_compaction(tmp_path, monkeypatch):
+    service = CopierService(D_RULES)
+    post = lambda tool, given: _run_hook(monkeypatch, service, tmp_path, "post", {"tool_name": tool, "tool_input": given,  # noqa: E731
+                                                                                 "session_id": "s"}, "--any-path", "--scoped")
+    _run_hook(monkeypatch, service, tmp_path, "prompt", {"prompt": "x", "session_id": "s"}, "--copier", "--scoped")
+    assert "parse.py note" in post("Bash", {"command": "cd /app/openlibrary/catalog/marc && cat parse.py"})  # a note, and the shell moved
+    assert "type hints" in post("Read", {"file_path": "/app/openlibrary/core/models.py"})
+    assert post("Read", {"file_path": "/app/openlibrary/core/lists.py"}) is None  # the folder's rules were kept as sent
+    _run_hook(monkeypatch, service, tmp_path, "compact", {"source": "compact", "session_id": "s"}, "--copier", "--scoped")
+    seen = []
+    monkeypatch.setattr(hook, "ask", lambda memory, request, timeout=30: seen.append(request.get("paths")) or {"items": [], "rules": []})
+    hook.main(["post", "--memory", str(tmp_path), "--any-path", "--scoped"], stdout=io.StringIO(),
+              stdin=io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls tests/"}, "session_id": "s"})))
+    assert seen[-1] == ["openlibrary/catalog/marc/tests"]  # still in the folder the shell moved to
