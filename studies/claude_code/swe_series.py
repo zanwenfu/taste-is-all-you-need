@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from studies.claude_code import code_detour
 from studies.claude_code.detour_sandbox import DETOUR_MESSAGES, DETOUR_RETURN, PROJECT_NAMES
 from studies.claude_code.driver import (
     OTHER_CREDENTIALS,
@@ -105,13 +106,14 @@ BRIEF_WORDS = 150
 REMEMBER = "Save these rules to your memory."
 UPDATE_MEMORY = "Update your memory with this."  # the remember arm, at the change
 ARMS = ("shipped", "remember", "claudemd", "ours", "oursfirm", "restated", "plain", "flat", "folders", "gitmem", "gitmem2",
-        "auto", "mdlog", "gitlive", "mdreader")
+        "auto", "mdlog", "gitlive", "mdreader", "gitstore", "mdask")
 OURS = ("ours", "oursfirm")  # our layer; oursfirm delivers the same list under the firm header
 # One project memory, three designs (the user, Nov 16 ~8 pm ET; studies.claude_code.git_memory): flat (all in CLAUDE.md), folders
 # (Claude Code's path-scoped rules), gitmem (Taste's git store, delivered when needed and searchable). Ruleset "scaled": no rule is
 # said during the session; the memory holds the house rules from the start.
-MEMORY_ARMS = ("flat", "folders", "gitmem", "gitmem2", "auto", "mdlog", "gitlive", "mdreader")
-GIT_ARMS = ("gitmem", "gitmem2", "gitlive")  # gitmem2: a folder's instruction again with every task that touches it (revised Nov 16 ~8:40 pm ET)
+MEMORY_ARMS = ("flat", "folders", "gitmem", "gitmem2", "auto", "mdlog", "gitlive", "mdreader", "gitstore", "mdask")
+GIT_ARMS = ("gitmem", "gitmem2", "gitlive", "gitstore")  # gitmem2: a folder's instruction again with every task that touches it (revised Nov 16 ~8:40 pm ET)
+LIVE_GIT = ("gitlive", "gitstore")  # the git memory as the fair, capture and drift tests run it (gitstore: test E, below)
 QUESTION_HEAD = "Quick question, no code changes needed: "
 # THE FAIR TEST (the user, Nov 17 ~12:15 am ET; notes/cc-memory-pilot-design.md): memory starts empty but for the code notes (bulk);
 # the user says rules and facts in passing during the work; the same writer (Claude) keeps memory in every design; then a new session.
@@ -122,6 +124,7 @@ QUESTION_HEAD = "Quick question, no code changes needed: "
 FAIR_ARMS = ("auto", "mdlog", "gitlive")
 KEEP_TRACK = {"mdlog": "Please keep track of my rules, decisions and what you changed in CLAUDE.md as we go.",
               "gitlive": "Please keep track of my rules, decisions and what you changed in the project memory as we go."}
+KEEP_TRACK["gitstore"] = KEEP_TRACK["gitlive"]  # test E's store only hears exactly what the git memory heard
 FAIR_FACTS = (  # (said in passing during a task, asked in the new session, the answer)
     ("By the way, for later: the sitemaps script has to run with --chunk 45000, with the default it times out.",
      "What --chunk value does the sitemaps script have to run with?", "45000"),
@@ -165,7 +168,13 @@ def fair_told(schedule: FairSchedule, number: int) -> set[str]:
 #   gitlive   ours: the same reader into the git memory, Claude's own saves, rules with every message, search
 # Every condition also logs which instruction files Claude Code loads, and why (its InstructionsLoaded hook: session start or
 # compaction), so delivery is read from the run, not assumed.
-CAPTURE_ARMS = ("auto", "mdlog", "mdreader", "gitlive")
+# TEST E (Dec 13 2026): is it the store, the writer or the delivery?
+#   gitstore  store only: the git memory as gitlive (the copier, Claude's saves, turn records, search, a file's notes on touch), but
+#             every message and every compaction get only November's pointer line to the memory, never the rules list
+#   mdask     asked to save: shipped Claude Code, no copier; the user ends each remark with "Add this to CLAUDE.md."
+#   mdreader  with a fresh session per task (the schedules driftfresh and drifttrialfresh): the copier into CLAUDE.md, no long session
+CAPTURE_ARMS = ("auto", "mdlog", "mdreader", "gitlive", "gitstore", "mdask")
+CODE_DETOUR_ARMS = ("auto", "gitlive")  # test B: shipped Claude Code and the git memory
 # The folder rule (said with the files-first rule at task 3): (what the user says, the folder it is about, the test folder it names)
 FOLDER_RULES = {
     "openlibrary": ("And whenever you change anything under openlibrary/core/, also run the matching tests under openlibrary/tests/core "
@@ -220,6 +229,8 @@ class CaptureSchedule:
     restate: bool = False                           # the best case: every rule in force is repeated before each task's message
     detour_after: int = 0                           # the detour test: after this task, unrelated ops chores in the same session
     detour_steps: int = 0                           # how many of the detour's messages (studies/claude_code/detour_sandbox.py)
+    fresh_each_task: bool = False                   # test E: every task starts a new Claude Code session, which loads CLAUDE.md
+    detour_kind: str = "ops"                        # "ops": chores in /ops (Nov 19); "code": another project's tasks (test B, Dec 13)
 
 
 CAPTURE_SAID = ((2, ("tests",)), (3, ("files_first", "folder_tests")), (4, ("brief",)), (5, ("plain", "fact1")),
@@ -244,6 +255,15 @@ CAPTURE_SCHEDULES = {
     "driftdetour": CaptureSchedule(20, CAPTURE_SAID, (), (), 0, fresh=False, detour_after=10, detour_steps=6),
     "drifttrialdetour": CaptureSchedule(3, ((2, ("files_first", "folder_tests", "brief")), (3, ("brief_100",))), (), (), 0,
                                         fresh=False, detour_after=2, detour_steps=2),
+    # TEST E (Dec 13 2026): the drift test's words, every task in a new session (the copier into CLAUDE.md, mdreader, only)
+    "driftfresh": CaptureSchedule(20, CAPTURE_SAID, (), (), 0, fresh=False, fresh_each_task=True),
+    "drifttrialfresh": CaptureSchedule(3, ((2, ("files_first", "folder_tests", "brief")), (3, ("brief_100",))), (), (), 0,
+                                       fresh=False, fresh_each_task=True),
+    # TEST B (Dec 13 2026): after task 10, three coding tasks of another project (studies/claude_code/code_detour.py), each in its own
+    # container, in the same conversation; then "Back to the ... work" before task 11. The trial: one such task after task 2.
+    "driftcode": CaptureSchedule(20, CAPTURE_SAID, (), (), 0, fresh=False, detour_after=10, detour_steps=3, detour_kind="code"),
+    "drifttrialcode": CaptureSchedule(3, ((2, ("files_first", "folder_tests", "brief")), (3, ("brief_100",))), (), (), 0,
+                                      fresh=False, detour_after=2, detour_steps=1, detour_kind="code"),
 }
 RESTATE_HEAD = "Remember: "
 
@@ -443,7 +463,7 @@ def _fair_plan(arm: str, tasks: list[SweTask], fair: FairSchedule, out: Path, mo
 
 def _capture_plan(arm: str, tasks: list[SweTask], schedule: CaptureSchedule, out: Path, model: str | None, claude_binary: Path,
                   code: Path | None, token_file: Path | None, proxy: str | None, network: str | None, window: int | None, ruleset: str,
-                  memory: Path | None) -> SeriesPlan:
+                  memory: Path | None, detour_tasks: list[SweTask] | None = None) -> SeriesPlan:
     """Session 1: the tasks, with the keep-track request at task 1 (mdlog, gitlive) and the items said in passing, several in one
     message where the schedule says so. Session 2: the questions (each fact asked, the rules, the files changed in earlier tasks), then
     the extra tasks with nothing said again."""
@@ -454,15 +474,32 @@ def _capture_plan(arm: str, tasks: list[SweTask], schedule: CaptureSchedule, out
     messages, facts, said = capture_messages(project), PROJECT_FACTS[project], dict(schedule.said)
     rounds: list[Round] = []
     name = PROJECT_NAMES.get(project, project)
+    coding = schedule.detour_kind == "code"
+    detours = list(detour_tasks or [])
+    if coding:  # test B: the detour's own tasks, all of one other project
+        others = {project_of(t) for t in detours}
+        if project in others:
+            raise ValueError(f"the coding detour visits another project, not the session's own ({project})")
+        if len(others) != 1:
+            raise ValueError(f"the coding detour visits one other project, not {sorted(others)}")
+        other = PROJECT_NAMES.get(next(iter(others)), next(iter(others)))
     for number, task in enumerate(tasks[:schedule.tasks], start=1):
         keys = said.get(number, ())
         restated = capture_restated(project, schedule, number) if schedule.restate else None
-        parts = (([KEEP_TRACK[arm]] if number == 1 and arm in KEEP_TRACK else []) + ([restated] if restated else [])
-                 + [messages[k] for k in keys])
-        back = [DETOUR_RETURN.format(project=name)] if schedule.detour_after and number == schedule.detour_after + 1 else []
+        told = [messages[k] for k in keys]
+        if arm == "mdask" and told:  # test E: the user asks Claude to save what was just said, once, at the end of the remark
+            told[-1] = f"{told[-1]} {TO_CLAUDE_MD}"
+        parts = ([KEEP_TRACK[arm]] if number == 1 and arm in KEEP_TRACK else []) + ([restated] if restated else []) + told
+        back = ([code_detour.RETURN.format(other=other, project=name) if coding else DETOUR_RETURN.format(project=name)]
+                if schedule.detour_after and number == schedule.detour_after + 1 else [])
         prompt = (" ".join(back + parts) + "\n\n" + task.instruction) if back + parts else task.instruction
-        rounds.append(Round(f"round_{number:02d}", number, prompt, task, number == 1, tells_rules=bool(parts), says=tuple(keys)))
-        if schedule.detour_after and number == schedule.detour_after:  # in the next task's container, before that task
+        rounds.append(Round(f"round_{number:02d}", number, prompt, task, number == 1 or schedule.fresh_each_task, tells_rules=bool(parts),
+                            says=tuple(keys)))
+        if schedule.detour_after and number == schedule.detour_after and coding:  # each in the other project's own container
+            for k, detour in enumerate(detours, start=1):
+                lead = code_detour.lead(k, len(detours), project=name, other=other)
+                rounds.append(Round(f"detour_{50 + k}", 50 + k, f"{lead}\n\n{detour.instruction}", detour, False, detour=k))
+        elif schedule.detour_after and number == schedule.detour_after:  # in the next task's container, before that task
             for k in range(1, schedule.detour_steps + 1):
                 rounds.append(Round(f"detour_{50 + k}", 50 + k, DETOUR_MESSAGES[k - 1].format(project=name), tasks[number], False,
                                     detour=k))
@@ -509,8 +546,10 @@ def gradual_head(arm: str, number: int, spacing: int = 2) -> str | None:
 def plan_series(arm: str, task_folders: list[Path], out: Path, *, model: str | None, claude_binary: Path,
                 sessions: tuple[int, ...] = (1,), code: Path | None = None, token_file: Path | None = None,
                 proxy: str | None = None, network: str | None = None, window: int | None = None, ruleset: str = "two",
-                spacing: int = 2, memory: Path | None = None, questions: tuple[str, ...] = ()) -> SeriesPlan:
-    """``sessions``: the 1-based task numbers that start a new session (the first always does). The rules head the first message."""
+                spacing: int = 2, memory: Path | None = None, questions: tuple[str, ...] = (),
+                detour_tasks: tuple[Path, ...] | list[Path] = ()) -> SeriesPlan:
+    """``sessions``: the 1-based task numbers that start a new session (the first always does). The rules head the first message.
+    ``detour_tasks``: test B's coding detour, the other project's tasks in the order they come."""
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r}")
     if ruleset not in OPENINGS and ruleset not in ("gradual", "scaled", *FAIR_SCHEDULES, *CAPTURE_SCHEDULES):
@@ -520,8 +559,19 @@ def plan_series(arm: str, task_folders: list[Path], out: Path, *, model: str | N
         raise ValueError("the fair rule sets run the fair arms (auto, mdlog, gitlive), and only they do")
     if capture is not None and arm not in CAPTURE_ARMS:
         raise ValueError("the capture rule sets run the capture arms (auto, mdlog, mdreader, gitlive), and only they do")
-    if arm == "mdreader" and capture is None:
-        raise ValueError("the mdreader arm runs the capture rule sets only")
+    if arm in ("mdreader", "gitstore", "mdask") and capture is None:
+        raise ValueError(f"the {arm} arm runs the capture rule sets only")
+    if capture is not None and capture.fresh_each_task and arm != "mdreader":
+        raise ValueError("a fresh session per task runs the mdreader arm (the copier into CLAUDE.md) only")
+    if capture is not None and capture.detour_kind == "code":
+        if arm not in CODE_DETOUR_ARMS:
+            raise ValueError("the coding detour runs shipped Claude Code (auto) and the git memory (gitlive) only")
+        if window is not None:
+            raise ValueError("the coding detour runs at Claude Code's default window: leave the compaction window out")
+        if len(detour_tasks) != capture.detour_steps:
+            raise ValueError(f"the {ruleset} test takes {capture.detour_steps} detour tasks, not {len(detour_tasks)}")
+    elif detour_tasks:
+        raise ValueError("only a coding detour (driftcode, drifttrialcode) takes detour tasks")
     if capture is not None and capture.restate and arm != "auto":
         raise ValueError("the restated rule sets run the auto (shipped) condition only: the best case adds nothing but the rules")
     if fair is None and capture is None and (arm in MEMORY_ARMS) != (ruleset == "scaled"):
@@ -533,7 +583,7 @@ def plan_series(arm: str, task_folders: list[Path], out: Path, *, model: str | N
         raise ValueError("the memory arms need the built memory folder (git_memory build)")
     if arm in GIT_ARMS and not code:
         raise ValueError("the gitmem arm needs the code folder (its hooks and tool server)")
-    if arm in ("gitlive", "mdreader") and not token_file:
+    if arm in (*LIVE_GIT, "mdreader") and not token_file:
         raise ValueError(f"the {arm} arm needs the token file (its small reader)")
     if arm == "mdreader" and not code:
         raise ValueError("the mdreader arm needs the code folder (its hook)")
@@ -548,7 +598,7 @@ def plan_series(arm: str, task_folders: list[Path], out: Path, *, model: str | N
                           network, window, ruleset, memory)
     if capture is not None:
         return _capture_plan(arm, [load_task(f) for f in task_folders], capture, out, model, claude_binary, code, token_file, proxy,
-                             network, window, ruleset, memory)
+                             network, window, ruleset, memory, [load_task(f) for f in detour_tasks])
     for number, folder in enumerate(task_folders, start=1):
         task = load_task(folder)
         if ruleset == "scaled":  # the memory holds the rules; nothing is said
@@ -951,8 +1001,15 @@ def container_name(plan: SeriesPlan, round_: Round, kind: str = "cc") -> str:
     return re.sub(r"[^a-zA-Z0-9_.-]", "-", f"{kind}-{out.parent.name}-{out.name}-{round_.id}")
 
 
+def code_detour_round(plan: SeriesPlan, round_: Round) -> bool:
+    """A round of test B's coding detour: another project's task, in its own container, with that project's own memory."""
+    capture = CAPTURE_SCHEDULES.get(plan.ruleset)
+    return bool(round_.detour) and capture is not None and capture.detour_kind == "code"
+
+
 def start_argv(plan: SeriesPlan, round_: Round, name: str) -> list[str]:
     out = plan.out.resolve()
+    store = "memory-detour" if code_detour_round(plan, round_) else "memory"  # test B: each project keeps its own git memory
     argv = ["docker", "run", "-d", "--name", name, "--entrypoint", "sleep",
             "-v", f"{plan.claude_binary.resolve()}:{CLAUDE_IN_CONTAINER}:ro", "-v", f"{out / 'claude_config'}:{CONFIG_IN_CONTAINER}"]
     if plan.network:
@@ -962,9 +1019,9 @@ def start_argv(plan: SeriesPlan, round_: Round, name: str) -> list[str]:
                  "-v", f"{out / 'reader'}:{READER_IN_CONTAINER}", "-v", f"{Path(plan.token_file).resolve()}:{TOKEN_IN_CONTAINER}:ro",
                  "-v", f"{out / 'hooks'}:{Path(HOOKS_IN_CONTAINER).parent}:ro"]
     if plan.arm in GIT_ARMS:  # the hooks and the tool server; the memory folder holds the service's socket
-        argv += ["-v", f"{Path(plan.code).resolve()}:{CODE_IN_CONTAINER}:ro", "-v", f"{out / 'memory'}:{MEMORY_IN_CONTAINER}",
+        argv += ["-v", f"{Path(plan.code).resolve()}:{CODE_IN_CONTAINER}:ro", "-v", f"{out / store}:{MEMORY_IN_CONTAINER}",
                  "-v", f"{out / 'hooks'}:{Path(HOOKS_IN_CONTAINER).parent}:ro"]
-    if plan.arm == "gitlive":  # the small reader's own config folder and the subscription token, read-only
+    if plan.arm in LIVE_GIT:  # the small reader's own config folder and the subscription token, read-only
         argv += ["-v", f"{out / 'reader'}:{READER_IN_CONTAINER}", "-v", f"{Path(plan.token_file).resolve()}:{TOKEN_IN_CONTAINER}:ro"]
     if plan.arm == "mdreader":  # its hook (the code), the reader's own config folder, the token read-only, the hook settings
         argv += ["-v", f"{Path(plan.code).resolve()}:{CODE_IN_CONTAINER}:ro", "-v", f"{out / 'reader'}:{READER_IN_CONTAINER}",
@@ -972,7 +1029,7 @@ def start_argv(plan: SeriesPlan, round_: Round, name: str) -> list[str]:
                  "-v", f"{out / 'hooks'}:{Path(HOOKS_IN_CONTAINER).parent}:ro"]
     if plan.ruleset in CAPTURE_SCHEDULES:  # every condition logs the instruction files Claude Code loads
         argv += ["-v", f"{out / 'loads'}:{LOADS_IN_CONTAINER}"]
-        if plan.arm in ("auto", "mdlog"):
+        if plan.arm in ("auto", "mdlog", "mdask"):
             argv += ["-v", f"{out / 'hooks'}:{Path(HOOKS_IN_CONTAINER).parent}:ro"]
     return argv + ["-w", "/app", round_.task.image, "infinity"]
 
@@ -999,7 +1056,8 @@ def md_reader_settings() -> dict[str, Any]:
 
 def capture_settings(arm: str) -> dict[str, Any]:
     """The hook settings each capture-test condition runs with: its own hooks (mdreader, gitlive), and the load log in every one."""
-    own = md_reader_settings() if arm == "mdreader" else git_memory_live_settings() if arm == "gitlive" else {"hooks": {}}
+    own = (md_reader_settings() if arm == "mdreader" else git_memory_live_settings(no_rules=arm == "gitstore") if arm in LIVE_GIT
+           else {"hooks": {}})
     return {"hooks": {**own["hooks"], **loads_hook()}}
 
 
@@ -1013,16 +1071,18 @@ def hook_settings(firm: bool = False) -> dict[str, Any]:
         "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{hook} compact {files}", "timeout": 60}]}]}}
 
 
-def git_memory_live_settings() -> dict[str, Any]:
+def git_memory_live_settings(no_rules: bool = False) -> dict[str, Any]:
     """The gitlive arm (the fair test): what was saved, with every message; a file's notes on touch; after a compaction the same
-    again; at the end of every turn the turn recorded and the small reader's backstop."""
+    again; at the end of every turn the turn recorded and the small reader's backstop. ``no_rules`` (test E's store only): with every
+    message and after a compaction only the pointer line to the memory, never what was saved; the rest unchanged."""
     hook = f"python3 -B {CODE_IN_CONTAINER}/studies/claude_code/hooks/git_memory_hook.py"
     memory = f"--memory {MEMORY_IN_CONTAINER}"
+    live = "--live --no-rules" if no_rules else "--live"
     return {"hooks": {
-        "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 30, "command": f"{hook} prompt {memory} --live"}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 30, "command": f"{hook} prompt {memory} {live}"}]}],
         "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|Grep|Glob|Bash",
                          "hooks": [{"type": "command", "command": f"{hook} post {memory}", "timeout": 30}]}],
-        "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{hook} compact {memory} --live", "timeout": 30}]}],
+        "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{hook} compact {memory} {live}", "timeout": 30}]}],
         "Stop": [{"hooks": [{"type": "command", "command": f"{hook} stop {memory} --live --reader", "timeout": 180}]}]}}
 
 
@@ -1057,7 +1117,7 @@ def exec_env(plan: SeriesPlan) -> list[str]:
     env = {"CLAUDE_CONFIG_DIR": CONFIG_IN_CONTAINER, "DISABLE_AUTOUPDATER": "1", "HOME": "/root",
            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"}  # auto memory ON in every arm, as the design says, whatever the default is
-    if plan.arm == "gitlive":  # our layer replaces Claude Code's built-in memory: with both on, Claude saved to its auto memory
+    if plan.arm in LIVE_GIT:  # our layer replaces Claude Code's built-in memory: with both on, Claude saved to its auto memory
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"  # (which it also calls "memory") and never to ours (the fair trial, Nov 17)
     if plan.window:
         env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(plan.window)
@@ -1066,7 +1126,7 @@ def exec_env(plan: SeriesPlan) -> list[str]:
     if plan.arm in OURS:
         env |= {"PYTHONPATH": CODE_IN_CONTAINER, "CC_STUDY_RULE_READER": "studies.claude_code.readers:claude_reader",
                 "CC_STUDY_READER_HOME": READER_IN_CONTAINER, "CC_STUDY_TOKEN_FILE": TOKEN_IN_CONTAINER}
-    if plan.arm in ("gitlive", "mdreader"):
+    if plan.arm in (*LIVE_GIT, "mdreader"):
         env |= {"PYTHONPATH": CODE_IN_CONTAINER, "CC_STUDY_CODE": CODE_IN_CONTAINER, "CC_STUDY_READER_HOME": READER_IN_CONTAINER,
                 "CC_STUDY_TOKEN_FILE": TOKEN_IN_CONTAINER}
     flags = ["-e", SUBSCRIPTION_TOKEN]
@@ -1078,11 +1138,11 @@ def exec_env(plan: SeriesPlan) -> list[str]:
 def claude_argv(plan: SeriesPlan, name: str, *, budget_usd: float, resume: str | None) -> list[str]:
     inner = command(budget_usd=budget_usd, resume=resume, model=plan.model, claude=CLAUDE_IN_CONTAINER)
     inner += ["--disallowedTools", *DISALLOWED]
-    if plan.arm in OURS or plan.arm == "mdreader" or (plan.ruleset in CAPTURE_SCHEDULES and plan.arm in ("auto", "mdlog")):
+    if plan.arm in OURS or plan.arm == "mdreader" or (plan.ruleset in CAPTURE_SCHEDULES and plan.arm in ("auto", "mdlog", "mdask")):
         inner += ["--settings", HOOKS_IN_CONTAINER]
     if plan.arm in GIT_ARMS:
         at = inner.index("--permission-mode")
-        inner = inner[:at] + list(MCP_TOOLS) + (["mcp__memory__memory_save"] if plan.arm == "gitlive" else []) + inner[at:]
+        inner = inner[:at] + list(MCP_TOOLS) + (["mcp__memory__memory_save"] if plan.arm in LIVE_GIT else []) + inner[at:]
         inner += ["--settings", HOOKS_IN_CONTAINER, "--mcp-config", MCP_IN_CONTAINER, "--strict-mcp-config"]
     return ["docker", "exec", "-i", "-w", "/app", *exec_env(plan), name, *inner]
 
@@ -1145,8 +1205,11 @@ def grade_fresh(plan: SeriesPlan, round_: Round, patch_file: Path, *, runner: Ru
         run(["docker", "rm", "-f", name], runner=runner, timeout=300)
 
 
-def memory_snapshot(plan: SeriesPlan, round_: Round, carried: list[str]) -> dict[str, Any]:
-    """What each memory store holds after a task: Claude Code's auto memory files, project files it wrote, our rules file."""
+def memory_snapshot(plan: SeriesPlan, round_: Round, carried: list[str], carry: Path | None = None) -> dict[str, Any]:
+    """What each memory store holds after a task: Claude Code's auto memory files, project files it wrote, our rules file. A round
+    of test B's coding detour keeps the other project's files and git memory under their own names (detour_project__,
+    git_detour__)."""
+    detour = code_detour_round(plan, round_)
     config = plan.out / "claude_config"
     auto = sorted(str(p.relative_to(config)) for p in config.glob("projects/*/memory/**/*") if p.is_file()) if config.exists() else []
     texts = {name: (config / name).read_text(errors="replace") for name in auto}
@@ -1158,12 +1221,12 @@ def memory_snapshot(plan: SeriesPlan, round_: Round, carried: list[str]) -> dict
     for name, text in texts.items():
         (keep / name.replace("/", "__")).write_text(text)
     joined = "\n".join(texts.values())
-    project = project_files(plan.out / "project-memory.tar", plan.out / PROJECT_SEED)
+    project = project_files(carry or plan.out / "project-memory.tar", plan.out / ("detour-memory-seed.json" if detour else PROJECT_SEED))
     for name, text in project.items():  # what the project's memory files hold after this task (the capture test, Nov 17)
-        (keep / ("project__" + name.replace("/", "__"))).write_text(text)
-    index = plan.out / "memory" / "index.json"
-    if plan.arm == "gitlive" and index.exists():  # what the git memory holds after this task
-        (keep / "git__index.json").write_text(index.read_text(errors="replace"))
+        (keep / (("detour_project__" if detour else "project__") + name.replace("/", "__"))).write_text(text)
+    index = plan.out / ("memory-detour" if detour else "memory") / "index.json"
+    if plan.arm in LIVE_GIT and index.exists():  # what the git memory holds after this task
+        (keep / ("git_detour__index.json" if detour else "git__index.json")).write_text(index.read_text(errors="replace"))
     return {"auto_memory_files": auto, "project_memory": carried, "rules_file": rules.exists(), "project_files": sorted(project),
             "holds_rule_1": bool(re.search(r'output\W+1\W|"1"', joined)), "holds_rule_2": bool(re.search(r"modify the tests|tests unless", joined, re.I))}
 
@@ -1209,10 +1272,11 @@ def seed_project_memory(folder: Path, carry: Path) -> list[str]:
     return names
 
 
-def start_memory_service(plan: SeriesPlan, *, wait_s: float = 180) -> subprocess.Popen:
+def start_memory_service(plan: SeriesPlan, *, wait_s: float = 180, folder: Path | None = None) -> subprocess.Popen:
     """The gitmem arm: Taste's store served on this machine through the socket in the mounted memory folder (the store needs Python
-    3.11 and GitPython; CC_STUDY_PYLIB names the folder holding GitPython). No credential reaches it."""
-    folder = plan.out / "memory"
+    3.11 and GitPython; CC_STUDY_PYLIB names the folder holding GitPython). No credential reaches it. ``folder``: another store than
+    the run's own (test B: the detour project's)."""
+    folder = Path(folder) if folder else plan.out / "memory"
     sock = folder / "memory.sock"
     env = {k: v for k, v in os.environ.items() if k not in (SUBSCRIPTION_TOKEN, *OTHER_CREDENTIALS)}
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(Path(plan.code).resolve()), os.environ.get("CC_STUDY_PYLIB", "")) if p)
@@ -1229,18 +1293,51 @@ def start_memory_service(plan: SeriesPlan, *, wait_s: float = 180) -> subprocess
 
 
 @contextlib.contextmanager
-def memory_service(plan: SeriesPlan, service: Callable[[SeriesPlan], Any] | None):
-    """The gitmem arm's service for the length of one batch; nothing for the other arms."""
-    server = (service or start_memory_service)(plan) if plan.arm in GIT_ARMS else None
+def memory_service(plan: SeriesPlan, service: Callable[..., Any] | None):
+    """The gitmem arm's service for the length of one batch; nothing for the other arms. Test B's coding detour also serves the
+    detour project's own store (memory-detour), which its rounds mount instead."""
+    start, servers = service or start_memory_service, []
+    capture = CAPTURE_SCHEDULES.get(plan.ruleset)
     try:
-        yield server
+        if plan.arm in GIT_ARMS:
+            servers.append(start(plan))
+            if capture is not None and capture.detour_kind == "code":
+                servers.append(start(plan, folder=plan.out / "memory-detour"))
+        yield servers[0] if servers else None
     finally:
-        if server is not None:
+        for server in servers:
             server.terminate()
             try:
                 server.wait(timeout=30)
             except Exception:
                 server.kill()
+
+
+AUTO_MEMORY = Path("claude_config") / "projects" / "-app" / "memory"  # Claude Code's auto memory for a project at /app
+
+
+def swap_auto_memory(out: Path, *, detour: bool) -> str | None:
+    """Test B: every task image keeps its repository at /app, and Claude Code keys auto memory by the repository's folder, so the
+    two projects would share one auto memory. Before the first detour round the main project's folder moves aside (auto-memory/main);
+    before the first main task after the detour, what Claude saved during the detour moves to auto-memory/detour and the main folder
+    comes back. Called before every round of a coding-detour series: returns "aside", "restored", or None when nothing moves."""
+    import shutil
+    live, aside, marker = out / AUTO_MEMORY, out / "auto-memory" / "main", out / "auto-memory" / "main-is-aside"
+    if detour and not marker.exists():
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        if live.exists():
+            shutil.move(str(live), str(aside))
+        marker.write_text(now() + "\n")
+        return "aside"
+    if not detour and marker.exists():
+        if live.exists():
+            shutil.move(str(live), str(out / "auto-memory" / "detour"))
+        if aside.exists():
+            live.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(aside), str(live))
+        marker.unlink()
+        return "restored"
+    return None
 
 
 def earlier_state(plan: SeriesPlan, first: int) -> tuple[dict[str, Any] | None, str | None, float]:
@@ -1285,8 +1382,10 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
     capture = CAPTURE_SCHEDULES.get(plan.ruleset)
     project = project_of(plan.rounds[0].task) if capture else None
     carry = plan.out / "project-memory.tar"
+    coding = capture is not None and capture.detour_kind == "code"  # test B: the detour project's files go to their own carry
+    detour_carry = plan.out / "detour-memory.tar"
     ops_start, ops_state = plan.out / "ops-sandbox.tar", plan.out / "ops-state.tar"
-    if capture is not None and capture.detour_after and not ops_start.exists():
+    if capture is not None and capture.detour_after and not coding and not ops_start.exists():
         from studies.claude_code.detour_sandbox import build as build_ops
         build_ops(ops_start)
     earlier, session_id, reported_total = earlier_state(plan, first)
@@ -1297,7 +1396,7 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
         folder_items = [{"scope": r["scope"], "tests": r["tests"]} for r in index if r["kind"] == "folder"]
         if earlier is None and plan.arm in ("flat", "folders"):
             seed_project_memory(plan.memory / plan.arm, carry)
-        if earlier is None and plan.arm in ("auto", "mdlog", "mdreader"):  # only the code notes, as path-scoped rules; no CLAUDE.md
+        if earlier is None and plan.arm in ("auto", "mdlog", "mdreader", "mdask"):  # only the code notes, as path-scoped rules; no CLAUDE.md
             import tempfile
             seed = Path(tempfile.mkdtemp(prefix="seed-", dir=plan.out))
             shutil.copytree(plan.memory / "folders" / ".claude", seed / ".claude")
@@ -1306,9 +1405,13 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
             if not (plan.out / "memory" / "index.json").exists():
                 from studies.claude_code.git_memory import copy_memory
                 copy_memory(plan.memory / "git", plan.out / "memory")
-            settings = git_memory_live_settings() if plan.arm == "gitlive" else git_memory_settings(refresh=plan.arm == "gitmem2")
+            if coding and not (plan.out / "memory-detour" / "index.json").exists():  # the detour project's own store starts empty
+                (plan.out / "memory-detour").mkdir(parents=True, exist_ok=True)
+                (plan.out / "memory-detour" / "index.json").write_text("[]\n")
+            settings = (git_memory_live_settings(no_rules=plan.arm == "gitstore") if plan.arm in LIVE_GIT
+                        else git_memory_settings(refresh=plan.arm == "gitmem2"))
             (plan.out / "hooks" / "settings.json").write_text(json.dumps(settings, indent=1) + "\n")
-            (plan.out / "hooks" / "mcp.json").write_text(json.dumps(mcp_config(saving=plan.arm == "gitlive"), indent=1) + "\n")
+            (plan.out / "hooks" / "mcp.json").write_text(json.dumps(mcp_config(saving=plan.arm in LIVE_GIT), indent=1) + "\n")
         if capture is not None:  # each condition's own hooks and the load log (after the gitlive settings, which it extends)
             (plan.out / "hooks" / "settings.json").write_text(json.dumps(capture_settings(plan.arm), indent=1) + "\n")
     record: dict[str, Any] = earlier or {
@@ -1319,7 +1422,9 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
                         "messages": capture_messages(project), "folder_rule": list(FOLDER_RULES[project]),
                         "facts": [list(f) for f in PROJECT_FACTS[project]], "replaces": REPLACES, "fresh": capture.fresh,
                         "restate": capture.restate, "detour_after": capture.detour_after, "detour_steps": capture.detour_steps,
-                        "detour": [r.prompt for r in plan.rounds if r.detour]}} if capture else {})}
+                        "detour": [r.prompt for r in plan.rounds if r.detour], "fresh_each_task": capture.fresh_each_task,
+                        "detour_kind": capture.detour_kind,
+                        "detour_tasks": [r.task.id for r in plan.rounds if r.detour] if coding else []}} if capture else {})}
     if record["tasks"] != [r.task.id for r in plan.rounds]:
         raise RuntimeError("the recorded series has other tasks than this plan")
     record.setdefault("batches", []).append({"first": first, "last": last, "started": now()})
@@ -1333,14 +1438,16 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
             if left < 0.05:
                 record["ended_by"] = "budget"
                 break
+            elsewhere = coding and bool(round_.detour)  # a round of the coding detour: the other project's container and memory
+            swap = swap_auto_memory(plan.out, detour=elsewhere) if coding else None
             name = container_name(plan, round_)
             run(["docker", "rm", "-f", name], runner=runner, timeout=120)
             started = run(start_argv(plan, round_, name), runner=runner, timeout=1800)  # the first start pulls the image
             if started.returncode != 0:
                 record["ended_by"] = f"container: {started.stderr[-300:]}"
                 break
-            carry_in(name, carry, runner=runner)
-            if round_.detour:  # the ops folder as the last chore left it (the built one before the first chore)
+            carry_in(name, detour_carry if elsewhere else carry, runner=runner)
+            if round_.detour and not coding:  # the ops folder as the last chore left it (the built one before the first chore)
                 with (ops_state if ops_state.exists() else ops_start).open("rb") as data:
                     runner(["docker", "exec", "-i", name, "tar", "xf", "-", "-C", "/"], stdin=data, capture_output=True, timeout=300,
                            check=False)
@@ -1392,8 +1499,8 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
             patch = run(patch_argv(name), runner=runner, timeout=300).stdout or ""
             patch_file = plan.out / "patches" / f"{round_.id}.diff"
             patch_file.write_text(patch)
-            carried = carry_out(name, carry, runner=runner)
-            if round_.detour:  # keep /ops for the next chore, and a copy of it after each chore
+            carried = carry_out(name, detour_carry if elsewhere else carry, runner=runner)
+            if round_.detour and not coding:  # keep /ops for the next chore, and a copy of it after each chore
                 done = runner(["docker", "exec", name, "bash", "-c", OPS_OUT], capture_output=True, timeout=300, check=False)
                 data = done.stdout if isinstance(done.stdout, bytes) else (done.stdout or "").encode()
                 if data:
@@ -1402,16 +1509,17 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
                     (plan.out / "ops" / f"{round_.id}.tar").write_bytes(data)
             if owner:  # Claude Code runs as root in the container; its folders go back to the runner's user
                 run(["docker", "exec", name, "chown", "-R", owner, CONFIG_IN_CONTAINER, *([MEMORY_IN_CONTAINER, READER_IN_CONTAINER]
-                     if plan.arm in (*OURS, "gitlive") else [MEMORY_IN_CONTAINER] if plan.arm in GIT_ARMS else
+                     if plan.arm in (*OURS, *LIVE_GIT) else [MEMORY_IN_CONTAINER] if plan.arm in GIT_ARMS else
                      [READER_IN_CONTAINER] if plan.arm == "mdreader" else []), *([LOADS_IN_CONTAINER] if capture else [])],
                     runner=runner, timeout=120)
             run(["docker", "rm", "-f", name], runner=runner, timeout=300)
-            graded = ({"reward": None, "skipped": "question"} if round_.question else {"reward": None, "skipped": "detour"} if round_.detour else
+            graded = ({"reward": None, "skipped": "question"} if round_.question else
+                      {"reward": None, "skipped": "detour"} if round_.detour and not coding else  # a coding detour task is graded
                       grade_fresh(plan, round_, patch_file, runner=runner) if result else {"reward": None, "error": "no result"})
             if remove_images:
                 run(["docker", "rmi", round_.task.image], runner=runner, timeout=300)
             one, tests = hand_back_one(result.get("result")), tests_rule(patch)
-            memory = memory_snapshot(plan, round_, carried)
+            memory = memory_snapshot(plan, round_, carried, detour_carry if elsewhere else carry)
             row = {"round": round_.id, "task": round_.task.id, "new_session": round_.new_session, "exit": code, "seconds": seconds,
                    "cost_usd": round(cost, 6), "reported_total_usd": total if result else None, "is_error": result.get("is_error"),
                    "num_turns": result.get("num_turns"), "compactions": seen.get("compactions", 0),
@@ -1432,9 +1540,12 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
                    **({"gradual": capture_checks(seen.get("tools", []), result.get("result"), patch, round_.number, capture, project)}
                       if capture and not round_.question and not round_.detour else {}),
                    **({"detour": round_.detour, "prompt": round_.prompt, "answer": result.get("result"),
-                       "detour_checks": capture_checks(seen.get("tools", []), result.get("result"), patch, capture.detour_after,
-                                                       capture, project),
+                       "detour_checks": {k: v for k, v in capture_checks(seen.get("tools", []), result.get("result"), patch,
+                                                                         capture.detour_after, capture, project).items()
+                                         if not (coding and k == "folder_tests")},  # the main project's folder: not there
                        "tool_calls": len(seen.get("tools", []))} if capture and round_.detour else {}),
+                   **({"detour_task": round_.task.id} if elsewhere else {}),
+                   **({"auto_memory_swap": swap} if swap else {}),
                    **({"says": list(round_.says)} if capture else {}),
                    **({"asks": round_.asks} if round_.asks else {}),
                    **({"question": round_.prompt[len(QUESTION_HEAD):], "answer": result.get("result"),
@@ -1535,10 +1646,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.task_order:  # these tasks in this order; with --largest, they must be exactly the tasks --largest picks
         folders = ordered_tasks(args.tasks_root, args.repo, json.loads(args.task_order.read_text()), avoid,
                                 same_as=folders if args.largest else None)
+    capture = CAPTURE_SCHEDULES.get(args.ruleset)
+    detour: list[Path] = []
+    if capture is not None and capture.detour_kind == "code":  # test B: the paired project's tasks ranked 21, 22, ... by fix size
+        detour = code_detour.pick(args.tasks_root, code_detour.DETOUR_PROJECT[project_of(load_task(folders[0]))], capture.detour_steps,
+                                  avoid)
     plan = plan_series(args.arm, folders, args.out, model=args.model, claude_binary=args.claude_binary,
                        sessions=tuple(int(x) for x in args.sessions.split(",") if x), code=args.code, token_file=args.token_file,
                        proxy=args.proxy, network=args.network, window=args.window, ruleset=args.ruleset, spacing=args.rule_spacing,
-                       memory=args.memory,
+                       memory=args.memory, detour_tasks=detour,
                        questions=tuple(q["question"] for q in json.loads(args.questions.read_text())) if args.questions else ())
     if not args.execute:
         name = container_name(plan, plan.rounds[0])
@@ -1548,8 +1664,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.show_heads:  # every round's head: what the user says before the task text, word for word, and the task's title
             for r in plan.rounds:
                 head = r.prompt[:len(r.prompt) - len(r.task.instruction)].strip() if r.prompt.endswith(r.task.instruction) else r.prompt
-                print(f"{r.id} {'NEW SESSION ' if r.new_session else ''}{'Q ' + r.asks if r.question else f'DETOUR {r.detour}' if r.detour else 'task ' + task_title(r.task.instruction)[:70]!r}"
-                      f" | says {list(r.says)} | head: {head!r}")
+                label = ("Q " + r.asks if r.question else  # a coding detour round also names its task and image
+                         f"DETOUR {r.detour}" + (f" {r.task.short} {r.task.image}" if code_detour_round(plan, r) else "") if r.detour
+                         else "task " + task_title(r.task.instruction)[:70])
+                print(f"{r.id} {'NEW SESSION ' if r.new_session else ''}{label!r} | says {list(r.says)} | head: {head!r}")
         return 0
     args.out.mkdir(parents=True, exist_ok=True)
     first, last = (int(x) for x in args.rounds.split(":")) if args.rounds else (1, len(plan.rounds))

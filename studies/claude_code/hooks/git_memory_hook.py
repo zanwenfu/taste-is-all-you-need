@@ -8,6 +8,9 @@ whose Python may be 3.8, and reach the memory service on the machine through the
     stop     Stop (the fair test, Nov 17): the turn just finished is recorded as one commit (the task, Claude's reply, the files changed,
              the tests run); with --reader, the small reader reads the user's message and saves any standing rule Claude did not
 
+With --no-rules (test E's store-only setup, Dec 13 2026: storage without delivery), the prompt and compact modes give only the
+pointer line, never the rules list, and do not ask the service for the rules; everything else is as with --live.
+
 With --refresh-folders (the design revised after the first run, Nov 16 ~8:40 pm ET: a folder's instruction delivered once was
 skipped when later tasks came back to that folder), each new user message forgets which folder instructions were delivered, so a
 folder's instruction comes again with every task that touches it; a file's notes still come once until a compaction.
@@ -117,7 +120,9 @@ def _output(event_name: str, text: str) -> str:
     return json.dumps({"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}})
 
 
-def rules_text(memory: Path, live: bool = False) -> str:
+def rules_text(memory: Path, live: bool = False, no_rules: bool = False) -> str:
+    if no_rules:  # test E's store only: the pointer line as November sent it before any rule was kept, and nothing else
+        return LIVE_TOOLS if live else TOOLS_LINE
     rules = ask(memory, {"op": "rules"}).get("rules") or []
     if live:  # the fair test: what Claude and the reader saved, and how to save and look up the rest
         return (LIVE_HEADER + "\n" + "".join(f"- {rule}\n" for rule in rules) + "\n" if rules else "") + LIVE_TOOLS
@@ -205,7 +210,7 @@ def record_turn(event: dict, memory: Path, project: Path, reader: bool) -> dict:
 
 
 def run(mode: str, event: dict, memory: Path, refresh_folders: bool = False, live: bool = False, reader: bool = False,
-        project: Path = Path("/app")) -> str:
+        project: Path = Path("/app"), no_rules: bool = False) -> str:
     session = str(event.get("session_id") or "")
     try:
         if mode == "stop":  # never blocks Claude: it prints nothing
@@ -215,15 +220,15 @@ def run(mode: str, event: dict, memory: Path, refresh_folders: bool = False, liv
         if mode == "prompt":
             if refresh_folders:
                 _forget_folders(memory, session)
-            text = rules_text(memory, live)
-            _log(memory, {"mode": mode, "chars": len(text)})
+            text = rules_text(memory, live, no_rules)
+            _log(memory, {"mode": mode, "chars": len(text), **({"no_rules": True} if no_rules else {})})
             return _output("UserPromptSubmit", text)
         if mode == "compact":
             if event.get("source", "compact") != "compact":
                 return ""
             _remember(memory, session, set())
-            text = rules_text(memory, live)
-            _log(memory, {"mode": mode, "chars": len(text)})
+            text = rules_text(memory, live, no_rules)
+            _log(memory, {"mode": mode, "chars": len(text), **({"no_rules": True} if no_rules else {})})
             return _output("SessionStart", text)
         paths = touched_paths(event)
         if not paths:
@@ -249,13 +254,14 @@ def main(argv=None, stdin=None, stdout=None) -> int:
     parser.add_argument("--refresh-folders", action="store_true", help="a folder's instruction again with every task that touches it")
     parser.add_argument("--live", action="store_true", help="the fair test: deliver what was saved, and say how to save")
     parser.add_argument("--reader", action="store_true", help="stop mode: the small reader saves standing rules Claude did not")
+    parser.add_argument("--no-rules", action="store_true", help="prompt and compact modes: the pointer line only, never the rules")
     args = parser.parse_args(argv)
     raw = (stdin or sys.stdin).read()
     try:
         event = json.loads(raw) if raw.strip() else {}
     except ValueError:
         event = {}
-    output = run(args.mode, event, args.memory, args.refresh_folders, args.live, args.reader)
+    output = run(args.mode, event, args.memory, args.refresh_folders, args.live, args.reader, no_rules=args.no_rules)
     if output:
         (stdout or sys.stdout).write(output)
     return 0

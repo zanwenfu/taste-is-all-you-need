@@ -350,3 +350,24 @@ def test_a_compaction_summary_is_never_read_as_the_users_message(tmp_path):
         {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}])
     turn = hook.last_turn(path)
     assert turn["user"].startswith("Use python -B.") and turn["reply"] == "Done."
+
+
+def test_store_only_shows_the_pointer_line_and_never_the_rules(tmp_path, monkeypatch):
+    """Test E's store-only setup (Dec 13): the store keeps every rule, but each message and each compaction gets only November's
+    pointer line, never the rules list; a file's notes still arrive on touch."""
+    service = FakeService()
+    monkeypatch.setattr(hook, "ask", service)
+
+    def run(mode, event, *flags):
+        out = io.StringIO()
+        hook.main([mode, "--memory", str(tmp_path), *flags], stdin=io.StringIO(json.dumps(event)), stdout=out)
+        return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"] if out.getvalue() else None
+    assert run("prompt", {"prompt": "fix it", "session_id": "s"}, "--live", "--no-rules") == hook.LIVE_TOOLS
+    assert run("compact", {"source": "compact", "session_id": "s"}, "--live", "--no-rules") == hook.LIVE_TOOLS
+    assert not any(c["op"] == "rules" for c in service.calls)
+    touch = {"tool_name": "Read", "tool_input": {"file_path": f"/app/{MARC}/parse.py"}, "session_id": "s"}
+    assert "parse.py note" in run("post", touch)
+    assert "- Rule A.\n- Rule B." in run("prompt", {"prompt": "fix it", "session_id": "s"}, "--live")  # the git memory still shows them
+    log = [json.loads(line) for line in (tmp_path / "deliveries.jsonl").read_text().splitlines()]
+    assert [(r["mode"], r.get("no_rules")) for r in log] == [("prompt", True), ("compact", True), ("post", None), ("prompt", None)]
+    assert log[0]["chars"] == len(hook.LIVE_TOOLS) == 257  # the size of November's first git memory delivery, before any rule was kept

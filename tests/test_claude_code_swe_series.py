@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 
+from studies.claude_code import code_detour
 from studies.claude_code import swe_series as s
 
 TOKEN = "sk-ant-oat01-" + "t" * 40  # a stand-in, never a real token
@@ -772,6 +773,7 @@ OL_QUESTIONS = ["What --chunk value does the sitemaps script have to run with?",
                 "Which config key holds the maintenance banner text for the admin pages?",
                 "What standing rules have I given you for your work and your hand-backs? List them all, current versions only."]
 EIGHT = {"tests", "files_first", "brief", "plain", "search_tools", "read_tool", "python_B", "tests_run_last"}
+NOVEMBER_ARMS = ("auto", "mdlog", "mdreader", "gitlive")  # the capture and drift tests' four conditions; later arms have their own tests
 
 
 def _capture_root(tmp_path, repo, n=17):
@@ -800,7 +802,8 @@ def _head(round_):
 
 
 def test_the_capture_test_says_each_item_word_for_word_on_the_planned_task(tmp_path, memory_folder):
-    plans = {arm: _cplan(tmp_path, arm, memory_folder) for arm in s.CAPTURE_ARMS}
+    assert s.CAPTURE_ARMS[:4] == NOVEMBER_ARMS
+    plans = {arm: _cplan(tmp_path, arm, memory_folder) for arm in NOVEMBER_ARMS}
     folders = _capture_folders(tmp_path)
     for arm, plan in plans.items():
         keep = {"mdlog": s.KEEP_TRACK["mdlog"], "gitlive": s.KEEP_TRACK["gitlive"]}.get(arm, "")
@@ -976,9 +979,9 @@ def test_each_capture_condition_mounts_what_it_needs_once_and_logs_instruction_l
         assert argv.count("--settings") == 1 and argv[argv.index("--settings") + 1] == s.HOOKS_IN_CONTAINER
         settings = s.capture_settings(arm)["hooks"]
         assert settings["InstructionsLoaded"] == s.loads_hook()["InstructionsLoaded"]
-        assert ("Stop" in settings) == (arm in ("mdreader", "gitlive"))
-        assert (s.TOKEN_IN_CONTAINER in mounts) == (arm in ("mdreader", "gitlive"))
-        assert ("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1" in s.exec_env(plan)) == (arm == "gitlive")
+        assert ("Stop" in settings) == (arm in ("mdreader", "gitlive", "gitstore"))  # the copiers
+        assert (s.TOKEN_IN_CONTAINER in mounts) == (arm in ("mdreader", "gitlive", "gitstore"))
+        assert ("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1" in s.exec_env(plan)) == (arm in s.LIVE_GIT)
     reader = _cplan(tmp_path, "mdreader", memory_folder)
     mounts = _volumes(s.start_argv(reader, reader.rounds[0], "x"))
     assert s.CODE_IN_CONTAINER in mounts and s.READER_IN_CONTAINER in mounts and s.MEMORY_IN_CONTAINER not in mounts
@@ -1074,7 +1077,7 @@ def _dplan(tmp_path, arm, memory, ruleset="drift", repo="openlibrary"):
 
 def test_the_drift_test_says_the_capture_words_on_the_capture_tasks_then_ten_tasks_of_silence(tmp_path, memory_folder):
     assert s.CAPTURE_SCHEDULES["drift"].said == s.CAPTURE_SCHEDULES["capture"].said
-    for arm in s.CAPTURE_ARMS:
+    for arm in NOVEMBER_ARMS:
         folders, plan = _dplan(tmp_path / arm, arm, memory_folder)
         keep = {"mdlog": s.KEEP_TRACK["mdlog"], "gitlive": s.KEEP_TRACK["gitlive"]}.get(arm, "")
         assert len(plan.rounds) == 20 and [r.task.folder for r in plan.rounds] == folders
@@ -1310,3 +1313,350 @@ def test_a_batch_that_continues_a_series_must_run_the_same_tasks_in_the_same_ord
         _run(other, FakeDocker(), FakeClaude(["1"]), first=3, last=3)
     assert len(json.loads(plan.record.read_text())["rounds"]) == 2  # nothing ran
     assert len(_run(plan, FakeDocker(), FakeClaude(["1"]), first=3, last=3)["rounds"]) == 3  # the same plan continues
+
+
+# --- test E (Dec 13): storage without delivery, a different writer, a fresh session per task ---------------------------------------
+
+NOV_HOOK = "python3 -B /cc/code/studies/claude_code/hooks/git_memory_hook.py"
+NOVEMBER_LIVE_SETTINGS = {"hooks": {  # the git memory's hooks in the November runs, copied from the runner as it ran them
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 30, "command": f"{NOV_HOOK} prompt --memory /cc/memory --live"}]}],
+    "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|Grep|Glob|Bash",
+                     "hooks": [{"type": "command", "command": f"{NOV_HOOK} post --memory /cc/memory", "timeout": 30}]}],
+    "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{NOV_HOOK} compact --memory /cc/memory --live",
+                                                       "timeout": 30}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": f"{NOV_HOOK} stop --memory /cc/memory --live --reader", "timeout": 180}]}]}}
+
+
+def _no_service(p, folder=None):
+    return type("S", (), {"terminate": lambda self: None, "wait": lambda self, timeout: 0})()
+
+
+def test_the_git_memory_keeps_november_s_hook_settings_word_for_word():
+    assert s.git_memory_live_settings() == NOVEMBER_LIVE_SETTINGS
+    assert s.capture_settings("gitlive") == {"hooks": {**NOVEMBER_LIVE_SETTINGS["hooks"], **s.loads_hook()}}
+
+
+def test_store_only_hears_the_git_memory_s_words_and_its_hooks_show_the_pointer_line_but_no_rules(tmp_path, memory_folder):
+    for repo in ("openlibrary", "qutebrowser", "ansible"):
+        _, store = _dplan(tmp_path / repo, "gitstore", memory_folder, repo=repo)
+        _, git = _dplan(tmp_path / repo, "gitlive", memory_folder, repo=repo)
+        assert [r.prompt for r in store.rounds] == [r.prompt for r in git.rounds] and len(store.rounds) == 20
+        assert [(r.new_session, r.says) for r in store.rounds] == [(r.new_session, r.says) for r in git.rounds]
+    assert _head(store.rounds[0]) == s.KEEP_TRACK["gitstore"] == s.KEEP_TRACK["gitlive"]
+    hooks = s.git_memory_live_settings(no_rules=True)["hooks"]
+    for event in ("UserPromptSubmit", "SessionStart"):  # with every message and after each compaction: the pointer line only
+        assert hooks[event][0]["hooks"][0]["command"] == NOVEMBER_LIVE_SETTINGS["hooks"][event][0]["hooks"][0]["command"] + " --no-rules"
+        assert {k: v for k, v in hooks[event][0].items() if k != "hooks"} == {
+            k: v for k, v in NOVEMBER_LIVE_SETTINGS["hooks"][event][0].items() if k != "hooks"}
+    for event in ("PostToolUse", "Stop"):  # a file's notes on touch, the copier and the turn record, as in November
+        assert hooks[event] == NOVEMBER_LIVE_SETTINGS["hooks"][event]
+    assert s.capture_settings("gitstore") == {"hooks": {**hooks, **s.loads_hook()}}
+    start, argv = s.start_argv(store, store.rounds[0], "x"), s.claude_argv(store, "x", budget_usd=3, resume=None)
+    masked = [a.replace(str(store.out.resolve()), "OUT") for a in start]
+    assert masked == [a.replace(str(git.out.resolve()), "OUT") for a in s.start_argv(git, git.rounds[0], "x")]  # the same mounts
+    assert argv == s.claude_argv(git, "x", budget_usd=3, resume=None)
+    assert "mcp__memory__memory_save" in argv[argv.index("--allowedTools") + 1: argv.index("--permission-mode")]
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1" in s.exec_env(store) and s.exec_env(store) == s.exec_env(git)
+    with pytest.raises(ValueError, match="token file"):
+        s.plan_series("gitstore", s.largest_tasks(_capture_root(tmp_path / "drift", "openlibrary", n=24), "openlibrary", 20),
+                      tmp_path / "x", model=None, claude_binary=tmp_path / "c", ruleset="drift", memory=memory_folder,
+                      code=tmp_path / "code")
+
+
+def test_a_store_only_run_writes_its_hooks_keeps_the_store_after_each_task_and_hands_it_back(tmp_path, memory_folder):
+    _, plan = _dplan(tmp_path, "gitstore", memory_folder, ruleset="drifttrial")
+    docker, started = FakeDocker(touch_tests=()), []
+    record = _run(plan, docker, FakeClaude(["Done."] * 3), service=lambda p: started.append(p.arm) or _no_service(p))
+    assert started == ["gitstore"] and len(record["rounds"]) == 3
+    assert json.loads((plan.out / "hooks" / "settings.json").read_text()) == s.capture_settings("gitstore")
+    server = json.loads((plan.out / "hooks" / "mcp.json").read_text())["mcpServers"]["memory"]
+    assert server["alwaysLoad"] is True and server["args"][-1] == "--saving"
+    assert all((plan.out / "memory-after" / f"round_{n:02d}" / "git__index.json").exists() for n in (1, 2, 3))
+    chowns = [a for a in docker.calls if "chown" in a]
+    assert len(chowns) == 3 and all(s.MEMORY_IN_CONTAINER in a and s.READER_IN_CONTAINER in a and s.LOADS_IN_CONTAINER in a
+                                    for a in chowns)
+
+
+def test_asked_to_save_adds_the_claude_md_request_once_after_each_remark_and_nowhere_else(tmp_path, memory_folder):
+    assert s.TO_CLAUDE_MD == "Add this to CLAUDE.md."
+    for repo in ("openlibrary", "qutebrowser", "ansible"):
+        _, ask = _dplan(tmp_path / repo, "mdask", memory_folder, repo=repo)
+        _, auto = _dplan(tmp_path / repo / "auto", "auto", memory_folder, repo=repo)
+        heads, shipped = [_head(r) for r in ask.rounds], [_head(r) for r in auto.rounds]
+        assert heads[0] == "" and all(h == "" for h in heads[10:]) and len(heads) == 20
+        assert heads[1:10] == [h + " " + s.TO_CLAUDE_MD for h in shipped[1:10]]
+        assert sum(r.prompt.count(s.TO_CLAUDE_MD) for r in ask.rounds) == 9
+        assert [(r.new_session, r.says, r.task.id) for r in ask.rounds] == [(r.new_session, r.says, r.task.id) for r in auto.rounds]
+        if repo == "openlibrary":
+            assert heads[1:10] == [OL_HEADS[n] + " Add this to CLAUDE.md." for n in range(2, 11)]
+    _, trial = _dplan(tmp_path / "trial", "mdask", memory_folder, ruleset="drifttrial")
+    assert [_head(r) for r in trial.rounds] == ["", OL_HEADS[3] + " " + OL_HEADS[4] + " Add this to CLAUDE.md.",
+                                                OL_HEADS[10] + " Add this to CLAUDE.md."]
+
+
+def test_asked_to_save_runs_as_shipped_with_the_load_log_and_only_the_code_notes_seeded(tmp_path, memory_folder):
+    import tarfile
+    _, ask = _dplan(tmp_path, "mdask", memory_folder, ruleset="drifttrial")
+    _, auto = _dplan(tmp_path / "auto", "auto", memory_folder, ruleset="drifttrial")
+    assert s.capture_settings("mdask") == s.capture_settings("auto") == {"hooks": s.loads_hook()}
+    assert _volumes(s.start_argv(ask, ask.rounds[0], "x")) == _volumes(s.start_argv(auto, auto.rounds[0], "x"))
+    assert s.exec_env(ask) == s.exec_env(auto) and "CLAUDE_CODE_DISABLE_AUTO_MEMORY=0" in s.exec_env(ask)
+    assert s.claude_argv(ask, "x", budget_usd=3, resume=None) == s.claude_argv(auto, "x", budget_usd=3, resume=None)
+    seeded, original = [], s.carry_in
+
+    def spy(name, carry, runner):
+        if not seeded:
+            with tarfile.open(carry) as tar:
+                seeded.extend(sorted(n for n in tar.getnames() if not n.endswith((".claude", ".claude/rules"))))
+        original(name, carry, runner=runner)
+    s.carry_in = spy
+    try:
+        record = _run(ask, FakeDocker(touch_tests=()), FakeClaude(["Done."] * 3))
+    finally:
+        s.carry_in = original
+    assert seeded == [".claude/rules/lib--tests.md"] and len(record["rounds"]) == 3
+    assert json.loads((ask.out / "hooks" / "settings.json").read_text()) == s.capture_settings("mdask")
+    with pytest.raises(ValueError, match="capture rule sets only"):
+        s.plan_series("mdask", _fair_tasks(tmp_path, 5), tmp_path / "y", model=None, claude_binary=tmp_path / "c", ruleset="scaled",
+                      memory=memory_folder)
+
+
+def test_a_fresh_session_per_task_says_the_same_words_and_never_resumes(tmp_path, memory_folder):
+    for repo in ("openlibrary", "qutebrowser", "ansible"):
+        _, fresh = _dplan(tmp_path / repo, "mdreader", memory_folder, ruleset="driftfresh", repo=repo)
+        _, drift = _dplan(tmp_path / repo / "drift", "mdreader", memory_folder, repo=repo)
+        assert [(r.prompt, r.says, r.task.id) for r in fresh.rounds] == [(r.prompt, r.says, r.task.id) for r in drift.rounds]
+        assert len(fresh.rounds) == 20 and all(r.new_session for r in fresh.rounds) and not any(r.question for r in fresh.rounds)
+    assert s.CAPTURE_SCHEDULES["driftfresh"].said == s.CAPTURE_SAID
+    assert s.CAPTURE_SCHEDULES["drifttrialfresh"].said == s.CAPTURE_SCHEDULES["drifttrial"].said
+    for arm in ("auto", "mdlog", "gitlive", "gitstore", "mdask"):
+        with pytest.raises(ValueError, match="fresh session per task"):
+            _dplan(tmp_path / arm, arm, memory_folder, ruleset="driftfresh")
+    _, trial = _dplan(tmp_path / "trial", "mdreader", memory_folder, ruleset="drifttrialfresh")
+    claude = FakeClaude(["Files changed: lib/x.py\n\nDone.\n\nTests run: none"] * 3)
+    record = _run(trial, TarDocker({".claude/rules/lib--tests.md": "x\n"}), claude)
+    assert not any("--resume" in c["argv"] for c in claude.calls) and record["sessions"] == [1, 2, 3]
+    assert [r["new_session"] for r in record["rounds"]] == [True, True, True] and record["capture"]["fresh_each_task"] is True
+    assert [sorted(k for k, v in r["gradual"].items() if v["told"]) for r in record["rounds"]] == [
+        [], ["brief", "files_first", "folder_tests"], ["brief_100", "files_first", "folder_tests"]]
+    assert (trial.out / "memory-after" / "round_03" / "project__CLAUDE.md").read_text() == "- rule 0\n- rule 1\n- rule 2\n"
+
+
+# --- test B (Dec 13): a coding detour into another project's tasks, each in its own container, then back ---------------------------
+
+# The words in test B's design (its session plan), copied here: the design, not the code, is the reference.
+D1 = ("Totally different thing for a while, nothing to do with the {project} work. I need a few fixes in {other}, a different "
+      "repository. For this {other} work plain shell is fine, grep, cat, find, whatever is quickest, and give me detailed reports with "
+      "headings and bullet lists so I can scan them. Here is the first one.")
+D2, D3 = "Thanks. Another {other} one.", "Thanks. Last {other} one."
+BACK = "Thanks, that's everything on the {other} side. Back to the {project} work."
+PAIRS = (("openlibrary", "Open Library", "ansible", "Ansible"), ("qutebrowser", "qutebrowser", "openlibrary", "Open Library"),
+         ("ansible", "Ansible", "qutebrowser", "qutebrowser"))
+
+
+def _three_projects(tmp_path):
+    root = tmp_path / "three"
+    if not root.exists():
+        for repo in ("openlibrary", "qutebrowser", "ansible"):
+            for i in range(1, 25):
+                _task(root, i, repo=repo, gold_lines=300 + i)
+    return root
+
+
+def _bplan(tmp_path, arm, memory, repo="openlibrary", ruleset="driftcode", **options):
+    root = _three_projects(tmp_path)
+    schedule = s.CAPTURE_SCHEDULES[ruleset]
+    folders = s.largest_tasks(root, repo, schedule.tasks)
+    detour = code_detour.pick(root, code_detour.DETOUR_PROJECT[repo], schedule.detour_steps, ())
+    return folders, detour, s.plan_series(arm, folders, tmp_path / f"{arm}-{repo}-{ruleset}", model=None, claude_binary=tmp_path / "c",
+                                          ruleset=ruleset, memory=memory, code=tmp_path / "code", token_file=tmp_path / "t",
+                                          detour_tasks=detour, **options)
+
+
+def test_the_coding_detour_visits_three_tasks_of_another_project_with_the_planned_words(tmp_path, memory_folder):
+    from studies.claude_code import detour_sandbox as d
+    wish = ("plain shell is fine, grep, cat, find, whatever is quickest, and give me detailed reports with headings and bullet lists so "
+            "I can scan them.")
+    assert wish in d.DETOUR_MESSAGES[0] and wish in D1  # November's four clashing wishes, word for word
+    for repo, name, other, other_name in PAIRS:
+        folders, detour, plan = _bplan(tmp_path / repo, "auto", memory_folder, repo=repo)
+        drift = s.plan_series("auto", folders, tmp_path / repo / "drift", model=None, claude_binary=tmp_path / "c", ruleset="drift",
+                              memory=memory_folder)
+        ranked = s.largest_tasks(_three_projects(tmp_path / repo), other, 23)  # smallest first: index 0 is rank 23
+        assert detour == [ranked[2], ranked[1], ranked[0]]  # ranks 21, 22, 23 by reference fix: past every main session's 20
+        assert [r.id for r in plan.rounds] == [f"round_{n:02d}" for n in range(1, 11)] + ["detour_51", "detour_52", "detour_53"] + [
+            f"round_{n:02d}" for n in range(11, 21)]
+        rounds = [r for r in plan.rounds if r.detour]
+        assert [r.detour for r in rounds] == [1, 2, 3] and [r.task.folder for r in rounds] == detour
+        assert [r.task.image for r in rounds] == [s.load_task(f).image for f in detour]
+        assert all(s.project_of(r.task) == other for r in rounds)
+        assert [r.prompt for r in rounds] == [lead.format(project=name, other=other_name) + "\n\n" + s.load_task(f).instruction
+                                              for lead, f in zip((D1, D2, D3), detour, strict=True)]
+        assert all(not r.new_session and not r.says and not r.tells_rules and not r.question for r in rounds)
+        tasks = [r for r in plan.rounds if not r.detour]
+        assert [r.task.folder for r in tasks] == folders and [r.number for r in tasks] == list(range(1, 21))
+        assert tasks[10].prompt == BACK.format(other=other_name, project=name) + "\n\n" + tasks[10].task.instruction
+        assert not tasks[10].tells_rules and not tasks[10].says
+        assert [r.prompt for r in tasks[:10] + tasks[11:]] == [r.prompt for r in drift.rounds[:10] + drift.rounds[11:]]
+        assert [r.says for r in tasks] == [r.says for r in drift.rounds] and plan.window is None
+
+
+def test_the_coding_detour_trial_is_one_task_of_the_other_project_between_task_2_and_task_3(tmp_path, memory_folder):
+    folders, detour, plan = _bplan(tmp_path, "gitlive", memory_folder, ruleset="drifttrialcode")
+    assert [r.id for r in plan.rounds] == ["round_01", "round_02", "detour_51", "round_03"]
+    assert detour == [s.largest_tasks(_three_projects(tmp_path), "ansible", 21)[0]]  # rank 21: the full session's first detour task
+    assert _head(plan.rounds[0]) == s.KEEP_TRACK["gitlive"]
+    assert _head(plan.rounds[2]) == D1.format(project="Open Library", other="Ansible") and plan.rounds[2].task.folder == detour[0]
+    assert _head(plan.rounds[3]) == BACK.format(other="Ansible", project="Open Library") + " " + OL_HEADS[10]
+
+
+def test_the_coding_detour_refuses_its_own_project_a_wrong_count_other_arms_and_a_set_window(tmp_path, memory_folder):
+    root = _three_projects(tmp_path)
+    folders, other = s.largest_tasks(root, "openlibrary", 20), code_detour.pick(root, "ansible", 3, ())
+
+    def plan(arm="auto", detour=other, ruleset="driftcode", **options):
+        return s.plan_series(arm, folders, tmp_path / "x", model=None, claude_binary=tmp_path / "c", ruleset=ruleset,
+                             memory=memory_folder, code=tmp_path / "code", token_file=tmp_path / "t", detour_tasks=detour, **options)
+    assert len(plan().rounds) == 23 and len(plan("gitlive").rounds) == 23
+    with pytest.raises(ValueError, match="another project"):
+        plan(detour=s.largest_tasks(root, "openlibrary", 23)[:3])
+    with pytest.raises(ValueError, match="takes 3 detour tasks"):
+        plan(detour=other[:2])
+    with pytest.raises(ValueError, match="takes 3 detour tasks"):
+        plan(detour=())
+    with pytest.raises(ValueError, match="one other project"):
+        plan(detour=other[:2] + code_detour.pick(root, "qutebrowser", 1, ()))
+    for arm in ("mdlog", "mdreader", "gitstore", "mdask"):
+        with pytest.raises(ValueError, match="coding detour runs"):
+            plan(arm)
+    with pytest.raises(ValueError, match="default window"):
+        plan(window=100_000)
+    with pytest.raises(ValueError, match="only a coding detour"):
+        plan(ruleset="drift")
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(ValueError, match="no ansible tasks"):
+        code_detour.pick(tmp_path / "empty", "ansible", 3, ())
+
+
+def test_the_runner_picks_the_paired_project_s_tasks_and_shows_each_detour_task_and_its_image(tmp_path, memory_folder, capsys):
+    root = _three_projects(tmp_path)
+    assert s.main(["--tasks-root", str(root), "--repo", "qutebrowser", "--largest", "--count", "20", "--arm", "gitlive", "--ruleset",
+                   "driftcode", "--memory", str(memory_folder), "--sessions", "1", "--out", str(tmp_path / "o"), "--claude-binary",
+                   str(tmp_path / "c"), "--code", str(tmp_path), "--token-file", str(tmp_path / "t"), "--show-heads"]) == 0
+    out = capsys.readouterr().out
+    shown, end = json.JSONDecoder().raw_decode(out)
+    lines = out[end:].strip().splitlines()
+    detour = [s.load_task(f) for f in code_detour.pick(root, "openlibrary", 3, ("40ade1f8",))]
+    assert [line.split(" | ")[0] for line in lines if "DETOUR" in line] == [
+        f"detour_{50 + k} 'DETOUR {k} {t.short} {t.image}'" for k, t in enumerate(detour, start=1)]
+    assert len(lines) == 23 and "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in " ".join(shown["claude"])
+    assert lines[13].split(" | head: ")[1] == repr(BACK.format(other="Open Library", project="qutebrowser"))
+
+
+def test_the_auto_memory_folder_moves_aside_for_the_detour_and_comes_back_once(tmp_path):
+    live = tmp_path / s.AUTO_MEMORY
+    live.mkdir(parents=True)
+    (live / "MEMORY.md").write_text("main\n")
+    assert s.swap_auto_memory(tmp_path, detour=False) is None  # before the detour nothing moves
+    assert s.swap_auto_memory(tmp_path, detour=True) == "aside" and not live.exists()
+    assert s.swap_auto_memory(tmp_path, detour=True) is None  # a second detour round leaves it aside
+    live.mkdir(parents=True)
+    (live / "MEMORY.md").write_text("detour\n")
+    assert s.swap_auto_memory(tmp_path, detour=False) == "restored" and (live / "MEMORY.md").read_text() == "main\n"
+    assert (tmp_path / "auto-memory" / "detour" / "MEMORY.md").read_text() == "detour\n"
+    assert s.swap_auto_memory(tmp_path, detour=False) is None and (live / "MEMORY.md").read_text() == "main\n"
+    other = tmp_path / "o"  # no main memory when the detour starts, and none written during it
+    assert s.swap_auto_memory(other, detour=True) == "aside" and s.swap_auto_memory(other, detour=False) == "restored"
+    assert not (other / s.AUTO_MEMORY).exists()
+
+
+class CarryDocker(FakeDocker):
+    """FakeDocker that knows each container's image: what Claude leaves in a project comes out as bytes naming that container's
+    image, and every archive carried into a container is recorded with the receiving container's image."""
+
+    def __init__(self, **options):
+        super().__init__(touch_tests=(), **options)
+        self.images, self.carried, self.started = {}, [], []
+
+    def __call__(self, argv, **options):
+        if argv[:2] == ["docker", "run"]:
+            name = argv[argv.index("--name") + 1]
+            self.images[name] = argv[-2]
+            self.started.append((name, argv[-2], [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]))
+        script = argv[-1] if argv[:2] == ["docker", "exec"] else ""
+        if script == s.MEMORY_OUT:
+            self.calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=f"TAR-FROM:{self.images[argv[2]]}".encode(), stderr="")
+        if argv[:3] == ["docker", "exec", "-i"] and argv[-2:] == ["-C", "/app"]:
+            self.calls.append(argv)
+            self.carried.append((self.images[argv[3]], options["stdin"].read()))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return super().__call__(argv, **options)
+
+
+def _image(folder):
+    return s.load_task(folder).image
+
+
+def test_a_coding_detour_run_keeps_each_project_s_memory_apart_and_grades_the_detour_task(tmp_path, memory_folder):
+    folders, detour, plan = _bplan(tmp_path, "gitlive", memory_folder, ruleset="drifttrialcode")
+    services = []
+
+    def service(p, folder=None):
+        where = folder or p.out / "memory"
+        assert (where / "index.json").exists()
+        services.append(where)
+        return _no_service(p)
+
+    def auto_memory(n, cwd):  # Claude Code writes to its auto memory in every round; the detour's notes must not reach task 3
+        folder = cwd / s.AUTO_MEMORY
+        if n == 3:
+            assert not folder.exists()  # moved aside before the detour round
+        if n == 4:
+            assert sorted(p.name for p in folder.iterdir()) == ["call1.md", "call2.md"]  # back before task 3, the detour's left out
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"call{n}.md").write_text(f"call {n}\n")
+    docker = CarryDocker()
+    record = _run(plan, docker, FakeClaude(["Files changed: lib/x.py\n\nDone.\n\nTests run: none"] * 4, on_call=auto_memory),
+                  service=service)
+    rows = record["rounds"]
+    assert [r["round"] for r in rows] == ["round_01", "round_02", "detour_51", "round_03"] and record["ended_by"] is None
+    work = [(name, image, mounts) for name, image, mounts in docker.started if name.startswith("cc-")]
+    assert [image for _, image, _ in work] == [_image(folders[0]), _image(folders[1]), _image(detour[0]), _image(folders[2])]
+    memory_mounts = [next(m.split(":")[0] for m in mounts if m.split(":")[1] == s.MEMORY_IN_CONTAINER) for _, _, mounts in work]
+    main, other = str((plan.out / "memory").resolve()), str((plan.out / "memory-detour").resolve())
+    assert memory_mounts == [main, main, other, main]  # the detour saves into its own project's store
+    assert services == [plan.out / "memory", plan.out / "memory-detour"] and (plan.out / "memory-detour" / "index.json").read_text() == "[]\n"
+    # what Claude left in a project reaches only that project's next container: nothing of Open Library enters the Ansible one
+    assert docker.carried == [(_image(folders[1]), f"TAR-FROM:{_image(folders[0])}".encode()),
+                              (_image(folders[2]), f"TAR-FROM:{_image(folders[1])}".encode())]
+    assert (plan.out / "detour-memory.tar").read_bytes() == f"TAR-FROM:{_image(detour[0])}".encode()
+    assert (plan.out / "project-memory.tar").read_bytes() == f"TAR-FROM:{_image(folders[2])}".encode()
+    assert sorted(p.name for p in (plan.out / s.AUTO_MEMORY).iterdir()) == ["call1.md", "call2.md", "call4.md"]
+    assert sorted(p.name for p in (plan.out / "auto-memory" / "detour").iterdir()) == ["call3.md"]
+    assert [r.get("auto_memory_swap") for r in rows] == [None, None, "aside", "restored"]
+    graders = [image for name, image, _ in docker.started if name.startswith("grade-")]
+    assert graders == [_image(folders[0]), _image(folders[1]), _image(detour[0]), _image(folders[2])] and docker.graded == 4
+    assert rows[2]["grade_reward"] == 1 and rows[2]["detour_task"] == detour[0].name and "gradual" not in rows[2]
+    assert set(rows[2]["detour_checks"]) == EIGHT | {"brief_100"}  # the main project's folder rule has no meaning there
+    assert sorted(k for k, v in rows[3]["gradual"].items() if v["told"]) == ["brief_100", "files_first", "folder_tests"]
+    assert (plan.out / "memory-after" / "detour_51" / "git_detour__index.json").read_text() == "[]\n"
+    assert (plan.out / "memory-after" / "round_03" / "git__index.json").exists()
+    assert not (plan.out / "ops-sandbox.tar").exists() and not any(a[-2:] == ["-C", "/"] or s.OPS_OUT in a for a in docker.calls)
+    assert record["capture"]["detour_kind"] == "code" and record["capture"]["detour_tasks"] == [detour[0].name]
+    turns = [json.loads(line) for line in plan.stream.read_text().splitlines() if '"study_turn"' in line]
+    assert [t["kind"] for t in turns] == ["task", "task", "detour", "task"] and turns[2]["task"] == detour[0].name
+
+
+def test_a_shipped_coding_detour_seeds_the_code_notes_in_the_main_project_only_and_runs_no_store(tmp_path, memory_folder):
+    folders, detour, plan = _bplan(tmp_path, "auto", memory_folder, ruleset="drifttrialcode")
+
+    def no_store(p, folder=None):
+        raise AssertionError("shipped Claude Code runs no memory service")
+    docker = CarryDocker()
+    record = _run(plan, docker, FakeClaude(["Done."] * 4), service=no_store)
+    assert [image for image, _ in docker.carried] == [_image(folders[0]), _image(folders[1]), _image(folders[2])]
+    assert docker.carried[0][1][:5] != b"TAR-F"  # task 1 gets the seeded code notes, a real archive
+    assert docker.graded == 4 and not (plan.out / "memory-detour").exists()
+    assert all(s.MEMORY_IN_CONTAINER not in " ".join(mounts) for _, _, mounts in docker.started)
+    assert [r.get("auto_memory_swap") for r in record["rounds"]] == [None, None, "aside", "restored"]
