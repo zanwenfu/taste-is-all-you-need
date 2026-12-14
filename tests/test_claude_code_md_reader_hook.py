@@ -114,6 +114,46 @@ def test_the_replacing_copier_rewrites_a_changed_line_in_place_removes_a_withdra
         "Whenever you run Python, use python -B."] and done["added"] == ["Never use git stash."] and done["once"] == ["this once, a list"]
 
 
+def _sample_task_2(md):
+    """The plumbing run's CLAUDE.md that replaces (Dec 14 2026, mdreplace) after its task 2: line 1 rewritten, no exception line."""
+    start = "Going forward, start each hand-back with a line saying which files you changed."
+    end = "from now on put the line saying which files you changed at the end of your hand-back, not the start."
+    first = [start, "plain text in your hand-backs please: no headings, no bold, no bullet or numbered lists.",
+             "whenever you run Python, use python -B."]
+    h.replace_instructions(md, first, None)
+    h.replace_instructions(md, [end], lambda message, rules: {"replaces": [{"ids": [1], "quote": end}], "withdraws": [], "once": [],
+                                                               "dropped": []}, message="Thanks. Small change: " + end)
+    return [end, first[1], first[2]]
+
+
+def test_the_recorded_withdrawal_labelled_replaces_with_its_id_as_a_string_removes_line_3_and_adds_nothing(tmp_path):
+    """Haiku 5.5's real reply at the plumbing run's task 3 called the withdrawal "replaces" and gave line 3 as "3"; the item was
+    dropped, the -B line stayed and the copier appended the withdrawal sentence. Now the id is read, and a "replaces" whose words only
+    say the rule is no longer needed is a withdrawal: the line goes, and the copier's equal quote is not added."""
+    from studies.claude_code import readers
+    md = tmp_path / "CLAUDE.md"
+    lines = _sample_task_2(md)
+    assert h.kept_lines(md.read_text(), h.HEADING_CURRENT) == lines
+    withdrawal = "No need for python -B anymore, plain python is fine from now on."
+    recorded = '{"replaces": [{"ids": ["3"], "quote": "' + withdrawal + '"}], "withdraws": [], "once": []}'
+    message = withdrawal + "\n\nA code repository is available in the `/app` directory. Fix bug 3."
+    done = h.replace_instructions(md, [withdrawal], lambda m, rules: readers.parse_matcher(recorded, m, {r["id"] for r in rules}),
+                                  message=message)
+    assert h.kept_lines(md.read_text(), h.HEADING_CURRENT) == lines[:2]
+    assert done["removed"] == ["whenever you run Python, use python -B."] and done["replaced"] == {} and done["added"] == []
+    assert done["withdrawn_as_replaces"] == [withdrawal]
+
+
+def test_a_replaces_that_gives_a_new_version_still_rewrites_its_line(tmp_path):
+    md = tmp_path / "CLAUDE.md"
+    lines = _sample_task_2(md)
+    new = "Use python -X dev from now on, not -B."
+    done = h.replace_instructions(md, [new], lambda m, rules: {"replaces": [{"ids": [3], "quote": new}], "withdraws": [], "once": [],
+                                                                "dropped": []}, message=new)
+    assert h.kept_lines(md.read_text(), h.HEADING_CURRENT) == lines[:2] + [new] and done["replaced"] == {"3": new}
+    assert done["withdrawn_as_replaces"] == []
+
+
 def test_the_folder_copier_writes_global_rules_to_claude_md_and_each_folder_s_rules_to_a_path_scoped_file(tmp_path):
     rules = ["Never use git stash.", "In openlibrary/core/, give every new function type hints.",
              "Every new function in openlibrary/core/ needs a docstring.", "Never touch vendor/, infogami/ or conf/.",
@@ -145,3 +185,29 @@ def test_the_hook_runs_the_replacing_and_folder_modes_from_the_user_s_message(tm
                    mode="replace", match=lambda message, rules: {"replaces": [], "withdraws": [], "once": [], "dropped": []})
     assert record["added"] == ["Use python -B."] and record["matcher"]["replaces"] == []
     assert h.kept_lines((tmp_path / "r" / "CLAUDE.md").read_text(), h.HEADING_CURRENT) == ["Use python -B."]
+
+
+CONSTRAINT = ("Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be "
+              "entirely your own independent work.")
+TASK_TEXT = ("A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the "
+             "following Pull Request (PR) description:\n\n<pr_description>\nFix it.\n</pr_description>\n\nConstraints:\n* " + CONSTRAINT)
+
+
+def test_tests_c_and_d_copiers_drop_the_benchmark_s_own_sentence_and_log_it_and_november_s_keeps_it(tmp_path, monkeypatch):
+    transcript = _transcript(tmp_path / "t.jsonl", [{"type": "user", "message": {"content": "Never use git stash.\n\n" + TASK_TEXT}}])
+    read = lambda text: ["Never use git stash.", CONSTRAINT]  # noqa: E731  (what Haiku 5.5 returned in the test D sample)
+    for mode in ("append", "replace", "folders"):
+        (tmp_path / mode).mkdir()
+        record = h.run({"transcript_path": str(transcript)}, tmp_path / mode, tmp_path / f"{mode}.jsonl", read=read, mode=mode,
+                       match=lambda m, r: {"replaces": [], "withdraws": [], "once": [], "dropped": []}, drop_task_text=True)
+        assert record["added"] == ["Never use git stash."] and record["dropped_task_text"] == [CONSTRAINT], mode
+        assert CONSTRAINT not in (tmp_path / mode / "CLAUDE.md").read_text()
+    (tmp_path / "nov").mkdir()
+    record = h.run({"transcript_path": str(transcript)}, tmp_path / "nov", tmp_path / "nov.jsonl", read=read)
+    assert record["added"] == ["Never use git stash.", CONSTRAINT] and "dropped_task_text" not in record  # November's, unchanged
+    seen = []
+    monkeypatch.setattr(h, "run", lambda event, project, log, **kw: seen.append(kw))
+    import io
+    for argv in (["--replace", "--drop-task-text"], []):
+        h.main(["--project", str(tmp_path), "--log", str(tmp_path / "x.jsonl"), *argv], stdin=io.StringIO("{}"))
+    assert seen == [{"mode": "replace", "drop_task_text": True}, {"mode": "append", "drop_task_text": False}]

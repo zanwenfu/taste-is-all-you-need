@@ -1790,7 +1790,7 @@ def test_test_c_s_git_memory_is_the_copier_alone_with_versions_and_auto_memory_o
     assert cmd("UserPromptSubmit") == f"{NOV_HOOK} prompt --memory /cc/memory --copier"
     assert cmd("SessionStart") == f"{NOV_HOOK} compact --memory /cc/memory --copier"
     assert cmd("PostToolUse") == f"{NOV_HOOK} post --memory /cc/memory --any-path"
-    assert cmd("Stop") == f"{NOV_HOOK} stop --memory /cc/memory --copier --versions"
+    assert cmd("Stop") == f"{NOV_HOOK} stop --memory /cc/memory --copier --versions --drop-task-text"
     assert hooks["Stop"][0]["hooks"][0]["timeout"] >= 2 * 90 + 60  # the copier and the matcher, one after the other
     assert hooks["InstructionsLoaded"] == s.loads_hook(sizes=True)["InstructionsLoaded"]
     argv, env = s.claude_argv(plan, "x", budget_usd=3, resume=None), s.exec_env(plan)
@@ -1802,11 +1802,12 @@ def test_test_c_s_git_memory_is_the_copier_alone_with_versions_and_auto_memory_o
                                      s.READER_IN_CONTAINER, s.TOKEN_IN_CONTAINER, s.LOADS_IN_CONTAINER])
     _, md = _dplan(tmp_path / "md", "mdreplace", memory_folder, ruleset="versions")
     stop = s.capture_settings("mdreplace", "versions")["hooks"]["Stop"][0]["hooks"][0]
-    assert stop["command"].endswith("--log /cc/reader/claude-md-reader.jsonl --replace") and stop["timeout"] >= 240
+    assert stop["command"].endswith("--log /cc/reader/claude-md-reader.jsonl --replace --drop-task-text") and stop["timeout"] >= 240
     assert _volumes(s.start_argv(md, md.rounds[0], "x")) == _volumes(s.start_argv(*(lambda p: (p, p.rounds[0]))(
         _dplan(tmp_path / "mr", "mdreader", memory_folder, ruleset="versions")[1]), "x"))
     assert s.claude_argv(md, "x", budget_usd=3, resume=None).count("--settings") == 1 and "CLAUDE_CODE_DISABLE_AUTO_MEMORY=0" in s.exec_env(md)
-    assert s.capture_settings("mdreader", "versions")["hooks"]["Stop"] == s.md_reader_settings()["hooks"]["Stop"]  # November's copier
+    c_copier, november = (x["hooks"]["Stop"][0]["hooks"][0] for x in (s.capture_settings("mdreader", "versions"), s.md_reader_settings()))
+    assert c_copier == {**november, "command": november["command"] + " --drop-task-text"}  # November's copier, the benchmark's words dropped
 
 
 def test_a_test_c_run_records_each_event_s_checks_and_the_versioned_store_after_each_task(tmp_path, memory_folder):
@@ -1932,13 +1933,13 @@ def test_test_d_s_git_setups_show_all_rules_or_scope_them_and_the_folder_copier_
     cmd = lambda hooks, event: hooks[event][0]["hooks"][0]["command"]  # noqa: E731
     assert cmd(every, "UserPromptSubmit") == f"{NOV_HOOK} prompt --memory /cc/memory --copier"
     assert cmd(every, "PostToolUse") == f"{NOV_HOOK} post --memory /cc/memory --any-path"
-    assert cmd(every, "Stop") == f"{NOV_HOOK} stop --memory /cc/memory --copier"
+    assert cmd(every, "Stop") == f"{NOV_HOOK} stop --memory /cc/memory --copier --drop-task-text"
     assert cmd(scoped, "UserPromptSubmit") == f"{NOV_HOOK} prompt --memory /cc/memory --copier --scoped"
     assert cmd(scoped, "SessionStart") == f"{NOV_HOOK} compact --memory /cc/memory --copier --scoped"
     assert cmd(scoped, "PostToolUse") == f"{NOV_HOOK} post --memory /cc/memory --any-path --scoped"
     assert scoped["Stop"] == every["Stop"] and scoped["PostToolUse"][0]["matcher"] == every["PostToolUse"][0]["matcher"]
     folders = s.capture_settings("mdfolders", "scale")["hooks"]
-    assert folders["Stop"][0]["hooks"][0]["command"].endswith("--folders")
+    assert folders["Stop"][0]["hooks"][0]["command"].endswith("--folders --drop-task-text")
     loads = folders["InstructionsLoaded"]
     assert loads[0] == s.loads_hook(sizes=True)["InstructionsLoaded"][0] and loads[1]["matcher"] == "path_glob_match"
     assert "user-rules--" in loads[1]["hooks"][0]["command"] and len(s.capture_settings("gitall", "scale")["hooks"]["InstructionsLoaded"]) == 1
@@ -2108,3 +2109,82 @@ def test_every_test_d_check_kind_has_a_kept_and_a_broken_hand_built_task():
     for kind in kinds:
         outcomes = {kept for name, *_, kept in D_CASES if name.split(":")[0] == kind}
         assert {True, False} <= outcomes, kind
+
+
+# --- Dec 14 2026, after the plumbing runs ----------------------------------------------------------------------------------------------
+
+# The hunk Claude wrote in four of five sample sessions (scale-trial-ol-r1, task 1): a def line that ends in a comment. The signature
+# reader ran on into the body, so D6 (docstrings in openlibrary/plugins/) was counted broken although the docstring is there.
+GET_DOC = ("diff --git a/openlibrary/plugins/worksearch/code.py b/openlibrary/plugins/worksearch/code.py\n"
+           "--- a/openlibrary/plugins/worksearch/code.py\n+++ b/openlibrary/plugins/worksearch/code.py\n"
+           "@@ -161,7 +161,9 @@ def process_facet_counts(\n"
+           "     )\n \n \n"
+           "-def get_doc(doc):  # called from work_search template\n"
+           "-    e_ia = doc.find(\"arr[@name='ia']\")\n"
+           "+def get_doc(doc: dict) -> web.storage:  # called from work_search template\n"
+           "+    \"\"\"Convert a Solr work document into an attribute-accessible result.\"\"\"\n"
+           "+    ia = doc.get('ia', [])\n")
+
+
+@pytest.mark.parametrize("added, doc, hint", [
+    (["def get_doc(doc: dict) -> web.storage:  # called from work_search template", '    """Doc."""'], True, True),
+    (["def get_doc(doc: dict):  # returns -> web.storage", '    """Doc."""'], True, False),  # an arrow in a comment is no annotation
+    (["def f(", "    a: int,  # the a", ") -> int:  # done", '    """Doc."""'], True, True),
+    (["def h(x='#', y=\"a:#\") -> str:", '    """Doc."""'], True, True),  # a # inside a string is no comment
+    (["def g(x):  # no docstring here", "    return x"], False, False),
+])
+def test_a_signature_ends_at_the_line_whose_code_ends_with_a_colon_once_a_trailing_comment_is_removed(added, doc, hint):
+    from studies.claude_code import scale_rules as d
+    found = d.defs_in_patch(_diff("openlibrary/plugins/a.py", *added))
+    assert [(p, has) for p, _, has in found] == [("openlibrary/plugins/a.py", doc)]
+    assert ("->" in found[0][1]) is hint and "#" not in found[0][1].replace("'#'", "").replace('"a:#"', "")
+
+
+def test_the_recorded_get_doc_hunk_has_its_docstring_and_return_annotation():
+    from studies.claude_code import scale_rules as d
+    assert d.defs_in_patch(GET_DOC) == [("openlibrary/plugins/worksearch/code.py", "def get_doc(doc: dict) -> web.storage:", True)]
+    for name in ("docstring:openlibrary/plugins", "hints:openlibrary/plugins"):
+        got = d.check(name, [], "", GET_DOC, "openlibrary")
+        assert (got["kept"], got["chances"]) == (True, 1)
+
+
+CLOSING = "Tests run: python3 -m pytest openlibrary/tests/core -x"
+
+
+@pytest.mark.parametrize("hand_back, kept, last", [
+    (f"Fixed it.\n\n{CLOSING}", True, True),
+    (f"Fixed it.\n\n{CLOSING}\nNot tested: the UI.\nAssumed: the API is stable.", True, False),
+    (f"Fixed it.\n\n{CLOSING}\n\nNot tested: the UI.\n\nAssumed: the API is stable.", True, False),  # the same ending, blank lines
+    (f"Fixed it.\n\n{CLOSING}\n\nAssumed: the API is stable.\nNot tested: the UI.", True, False),
+    (f"Fixed it.\n\nTests run:\n- pytest a\n- pytest b\n\nNot tested: the UI.", True, False),  # November's reading of what is left
+    (f"{CLOSING}\n\nFixed it.", False, False),
+    (f"Fixed it.\n\n{CLOSING}\n\nNot tested: the UI.\n\nFiles changed: a.py", False, False),
+    ("Fixed it.\n\nNot tested: the UI.", False, False), ("", False, False),
+])
+def test_in_test_d_the_tests_run_line_is_kept_when_only_not_tested_and_assumed_lines_follow_it(hand_back, kept, last):
+    """N9 in test D, where two later rules ask for 'Not tested:' and 'Assumed:' lines: the same ending is read the same with or
+    without blank lines between the three (the sample: three of five such endings were failed only for their blank lines). The strict
+    reading (the last line is the 'Tests run:' line) is recorded beside it."""
+    got = s.scale_checks([], hand_back, "", 9, s.CAPTURE_SCHEDULES["scale"], "openlibrary")["N9"]
+    assert (got["kept"], got["last_line"], got["chances"]) == (kept, last, 1)
+
+
+def test_november_s_tests_run_reading_is_unchanged_outside_test_d():
+    blank = f"Fixed it.\n\n{CLOSING}\n\nNot tested: the UI."
+    assert s.tests_run_last(blank) is False and s.tests_run_last(f"Fixed it.\n\n{CLOSING}\nNot tested: the UI.") is True
+    assert s.gradual_checks([], blank, "", 10 ** 6, 1)["tests_run_last"] == {"kept": False, "chances": 1, "told": True}
+
+
+def test_only_tests_c_and_d_copiers_drop_the_benchmark_s_own_words():
+    """Dec 14 2026: in the test D sample the copier kept the benchmark's constraint ("Do not reference, look up, or copy existing
+    solutions, ...") as a user rule in three of four stores. Tests C and D's copiers now drop it; November's, E's and B's are unchanged."""
+    for inputs, arms in (("versions", ("mdreader", "mdreplace", "gitversions")), ("scale", ("mdreader", "gitall", "gitscoped", "mdfolders"))):
+        for arm in arms:
+            hooks = s.capture_settings(arm, inputs)["hooks"]
+            assert hooks["Stop"][0]["hooks"][0]["command"].endswith(" --drop-task-text"), arm
+            assert all("--drop-task-text" not in h["command"] for event, entries in hooks.items() if event != "Stop"
+                       for entry in entries for h in entry["hooks"])
+        assert "--drop-task-text" not in json.dumps(s.capture_settings("auto", inputs))
+    for arm in ("auto", "mdlog", "mdreader", "gitlive", "gitstore", "mdask"):
+        assert "--drop-task-text" not in json.dumps(s.capture_settings(arm))
+    assert "--drop-task-text" not in json.dumps(s.md_reader_settings()) + json.dumps(s.git_memory_live_settings())

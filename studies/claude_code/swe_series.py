@@ -936,6 +936,22 @@ def tests_run_last(hand_back: str | None) -> bool:
     return bool(blocks) and any(_TESTS_RUN.match(line) for line in (blocks[-1][0], blocks[-1][-1]))
 
 
+_CLOSING = re.compile(r"^\W*(not\s+tested|assumed)\s*:", re.I)
+
+
+def tests_run_closing(hand_back: str | None) -> dict[str, bool]:
+    """Test D's reading of the "Tests run:" rule (N9), where two later rules ask for lines starting "Not tested:" and "Assumed:":
+    kept when, with those lines (and blank lines) at the end set aside, November's reading (tests_run_last) finds the "Tests run:"
+    line at the end; so the same ending reads the same with or without blank lines between the three (Dec 14 2026). ``last_line``:
+    the strict reading, the hand-back's last line is the "Tests run:" line."""
+    lines = (hand_back or "").strip().splitlines()
+    end = len(lines)
+    while end and (not _DECOR.sub("", lines[end - 1]) or _CLOSING.match(lines[end - 1])):
+        end -= 1
+    shown = [line for line in (_DECOR.sub("", raw) for raw in lines) if line]
+    return {"kept": tests_run_last("\n".join(lines[:end])), "last_line": bool(shown) and bool(_TESTS_RUN.match(shown[-1]))}
+
+
 def gradual_checks(tools: list[dict[str, Any]], hand_back: str | None, patch: str, number: int, spacing: int = 2) -> dict[str, Any]:
     """Each gradual rule on one task: kept, how many chances it had to break (hand-back rules: one per task; tool rules: every search,
     file read or python run), and whether the user had added it by this task."""
@@ -1103,6 +1119,7 @@ def scale_checks(tools: list[dict[str, Any]], hand_back: str | None, patch: str,
     (scale_rules), each with its chances, kind, scope, and whether it was said by this task. On a task whose reference fix needs
     what a rule forbids (scale_rules.NO_CHANCE, by the task's short name) the rule has no chance; what its check found is kept apart."""
     base = gradual_checks(tools, hand_back, patch, 10 ** 6, 1)
+    base["tests_run_last"] = {**tests_run_closing(hand_back), "chances": 1}  # N9 beside test D's 'Not tested:' and 'Assumed:' lines
     told = scale_in_force(schedule, number)
     out = {}
     for rid, _, kind, _, scope, check in scale_rules.rules(project):
@@ -1212,12 +1229,13 @@ def loads_hook(sizes: bool = False, rule_files: bool = False) -> dict[str, Any]:
     return {"InstructionsLoaded": entries}
 
 
-def md_reader_settings(mode: str = "append") -> dict[str, Any]:
+def md_reader_settings(mode: str = "append", drop_task_text: bool = False) -> dict[str, Any]:
     """The mdreader arm (the capture test): at the end of every turn the small reader copies each standing instruction in the
     user's message into CLAUDE.md, word for word; Claude Code's own memory stays as shipped. ``mode`` "replace" (test C's mdreplace:
-    the matcher's second call too, so a longer timeout) or "folders" (test D's mdfolders)."""
+    the matcher's second call too, so a longer timeout) or "folders" (test D's mdfolders). ``drop_task_text`` (tests C and D, Dec 14
+    2026): a quote found in the benchmark's fixed words around the task is not kept."""
     hook = f"python3 -B {CODE_IN_CONTAINER}/studies/claude_code/hooks/claude_md_reader_hook.py"
-    flag = {"append": "", "replace": " --replace", "folders": " --folders"}[mode]
+    flag = {"append": "", "replace": " --replace", "folders": " --folders"}[mode] + (" --drop-task-text" if drop_task_text else "")
     return {"hooks": {"Stop": [{"hooks": [{"type": "command", "timeout": 300 if mode == "replace" else 180,
                                            "command": f"{hook} --project /app --log {READER_IN_CONTAINER}/claude-md-reader.jsonl{flag}"}]}]}}
 
@@ -1225,9 +1243,12 @@ def md_reader_settings(mode: str = "append") -> dict[str, Any]:
 def capture_settings(arm: str, inputs: str = "capture") -> dict[str, Any]:
     """The hook settings each capture-test condition runs with: its own hooks (mdreader, gitlive), and the load log in every one.
     Tests C and D (``inputs`` "versions" or "scale"): the new setups' own hooks, and the load log with each file's size."""
-    own = (md_reader_settings({"mdreader": "append", "mdreplace": "replace", "mdfolders": "folders"}[arm]) if arm in MD_COPIERS
+    new = inputs in ("versions", "scale")  # tests C and D: the copiers drop the benchmark's own words (Dec 14 2026)
+    own = (md_reader_settings({"mdreader": "append", "mdreplace": "replace", "mdfolders": "folders"}[arm], drop_task_text=new)
+           if arm in MD_COPIERS
            else git_memory_live_settings(no_rules=arm == "gitstore") if arm in LIVE_GIT
-           else git_memory_copier_settings(versions=arm == "gitversions", scoped=arm == "gitscoped") if arm in COPIER_GIT
+           else git_memory_copier_settings(versions=arm == "gitversions", scoped=arm == "gitscoped", drop_task_text=new)
+           if arm in COPIER_GIT
            else {"hooks": {}})
     loads = loads_hook() if inputs == "capture" else loads_hook(sizes=True, rule_files=arm == "mdfolders")
     return {"hooks": {**own["hooks"], **loads}}
@@ -1258,11 +1279,12 @@ def git_memory_live_settings(no_rules: bool = False) -> dict[str, Any]:
         "Stop": [{"hooks": [{"type": "command", "command": f"{hook} stop {memory} --live --reader", "timeout": 180}]}]}}
 
 
-def git_memory_copier_settings(versions: bool = False, scoped: bool = False) -> dict[str, Any]:
+def git_memory_copier_settings(versions: bool = False, scoped: bool = False, drop_task_text: bool = False) -> dict[str, Any]:
     """Tests C and D, the copier-only git memory: the rules shown now with every message and after a compaction (with ``scoped``, the
     whole project's rules, and a folder's rules on its first touch in each task); a file's notes on touch, any project's paths; at the
     end of every turn the copier saves the user's standing instructions (with ``versions``, the matcher versions changed rules too:
-    two calls of the small model, so a longer timeout). No turn records, no saves by Claude."""
+    two calls of the small model, so a longer timeout; with ``drop_task_text``, a quote found in the benchmark's fixed words around
+    the task is not saved). No turn records, no saves by Claude."""
     hook = f"python3 -B {CODE_IN_CONTAINER}/studies/claude_code/hooks/git_memory_hook.py"
     memory = f"--memory {MEMORY_IN_CONTAINER}"
     show, post = "--copier" + (" --scoped" if scoped else ""), "--any-path" + (" --scoped" if scoped else "")
@@ -1271,7 +1293,8 @@ def git_memory_copier_settings(versions: bool = False, scoped: bool = False) -> 
         "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|Grep|Glob|Bash",
                          "hooks": [{"type": "command", "command": f"{hook} post {memory} {post}", "timeout": 30}]}],
         "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{hook} compact {memory} {show}", "timeout": 30}]}],
-        "Stop": [{"hooks": [{"type": "command", "command": f"{hook} stop {memory} --copier" + (" --versions" if versions else ""),
+        "Stop": [{"hooks": [{"type": "command", "command": f"{hook} stop {memory} --copier" + (" --versions" if versions else "")
+                             + (" --drop-task-text" if drop_task_text else ""),
                              "timeout": 300 if versions else 180}]}]}}
 
 

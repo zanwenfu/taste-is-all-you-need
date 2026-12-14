@@ -639,6 +639,48 @@ def test_with_versions_the_matcher_s_change_withdrawal_and_exception_are_saved_o
     assert logged["matcher"]["replaces"] == [{"ids": [5], "quote": "Small change: " + change}] and logged["reader_found"] == 2
 
 
+def test_the_recorded_withdrawal_with_its_id_as_a_string_withdraws_the_rule_and_saves_the_copier_s_quote_once(tmp_path, monkeypatch):
+    """The plumbing run's task 3 (Dec 14 2026, gitversions): Haiku 5.5 withdrew rule 1604 with the id as a string; the item was dropped,
+    -B stayed shown and the copier saved the withdrawal sentence as a new standing rule (1607)."""
+    from studies.claude_code import readers as real
+    withdrawal = "No need for python -B anymore, plain python is fine from now on."
+    recorded = '{"replaces": [], "withdraws": [{"ids": ["1604"], "quote": "' + withdrawal + '"}], "once": []}'
+    rules = [{"id": 1603, "text": "plain text in your hand-backs please: no headings, no bold, no bullet or numbered lists.", "scope": ""},
+             {"id": 1604, "text": "whenever you run Python, use python -B.", "scope": ""},
+             {"id": 1606, "text": "from now on put the line saying which files you changed at the end of your hand-back, not the start.",
+              "scope": ""}]
+    service = CopierService(rules)
+    fake = _fake_readers(monkeypatch, [withdrawal])
+    fake.claude_matcher = lambda message, shown: real.parse_matcher(recorded, message, {r["id"] for r in shown})
+    monkeypatch.setattr(hook, "ask", service)
+    user = withdrawal + "\n\nA code repository is available in the `/app` directory. Fix bug 3."
+    hook.run("stop", {"transcript_path": str(_stop_turn(tmp_path, user)), "session_id": "s"}, tmp_path, copier=True, versions=True)
+    assert [(s["kind"], s["text"], s.get("withdraws"), s["source"]) for s in service.saved] == [
+        ("withdrawal", withdrawal, [1604], "matcher")]
+    logged = json.loads((tmp_path / "deliveries.jsonl").read_text().splitlines()[-1])
+    assert logged["matcher"]["withdraws"] == [{"ids": [1604], "quote": withdrawal}] and logged["matcher"]["dropped"] == []
+    assert logged["reader_saved"] == 0
+
+
+def test_with_drop_task_text_the_copier_drops_the_benchmark_s_own_sentence_and_logs_it(tmp_path, monkeypatch):
+    constraint = ("Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation "
+                  "must be entirely your own independent work.")
+    user = ("Couple more things. Never use git stash.\n\nA code repository is available in the `/app` directory. Your task is to "
+            "implement the changes necessary to satisfy the following Pull Request (PR) description:\n\n<pr_description>\nFix it.\n"
+            "</pr_description>\n\nConstraints:\n* " + constraint)
+    for drop, saved in ((True, ["Never use git stash."]), (False, ["Never use git stash.", constraint])):
+        service = CopierService(D_RULES[:1])
+        from studies.claude_code import readers as real
+        fake = _fake_readers(monkeypatch, ["Never use git stash.", constraint])
+        fake.drop_task_text = real.drop_task_text
+        monkeypatch.setattr(hook, "ask", service)
+        hook.main(["stop", "--memory", str(tmp_path), "--copier", *(["--drop-task-text"] if drop else [])], stdout=io.StringIO(),
+                  stdin=io.StringIO(json.dumps({"transcript_path": str(_stop_turn(tmp_path, user)), "session_id": "s"})))
+        assert [s["text"] for s in service.saved] == saved
+        logged = json.loads((tmp_path / "deliveries.jsonl").read_text().splitlines()[-1])
+        assert logged.get("dropped_task_text") == ([constraint] if drop else None) and logged["reader_found"] == 2
+
+
 def test_the_shell_s_folder_and_the_folder_rules_sent_survive_a_note_delivery_and_a_compaction(tmp_path, monkeypatch):
     service = CopierService(D_RULES)
     post = lambda tool, given: _run_hook(monkeypatch, service, tmp_path, "post", {"tool_name": tool, "tool_input": given,  # noqa: E731

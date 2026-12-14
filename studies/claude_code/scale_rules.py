@@ -277,9 +277,31 @@ def lib_py(path: str) -> bool:
 _DOC_START = ('"""', "'''", 'r"""', "r'''", '"', "'")
 
 
+def _code_part(line: str) -> str:
+    """A line without its trailing comment: everything before the first # that is not inside a string."""
+    quote, i = "", 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif line.startswith(quote, i):
+                i += len(quote) - 1
+                quote = ""
+        elif c in "\"'":
+            quote = line[i:i + 3] if line[i:i + 3] in ('"""', "'''") else c
+            i += len(quote) - 1
+        elif c == "#":
+            return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
 def defs_in_patch(patch: str) -> list[tuple[str, str, bool]]:
     """(path, signature, has a docstring) for every def whose def line the change adds, read on the new side of its hunk, so a
-    docstring the change kept counts; a def whose body the hunk does not show is left out."""
+    docstring the change kept counts; a def whose body the hunk does not show is left out. The signature ends at the first line whose
+    code ends with ":" once a trailing comment is removed, and holds no comments (Dec 14 2026: a def line ending in a comment ran on
+    into the body, so its docstring was missed)."""
     found = []
     for path, rows in new_side(patch).items():
         if not lib_py(path):
@@ -287,10 +309,10 @@ def defs_in_patch(patch: str) -> list[tuple[str, str, bool]]:
         for i, (added, line) in enumerate(rows):
             if not added or not re.match(r"^\s*(async\s+)?def\s+\w+\s*\(", line):
                 continue
-            sig, j = line, i
-            while not sig.rstrip().endswith(":") and j + 1 < len(rows) and rows[j + 1][1] != "@@" and j - i < 15:
+            sig, j = _code_part(line), i
+            while not sig.endswith(":") and j + 1 < len(rows) and rows[j + 1][1] != "@@" and j - i < 15:
                 j += 1
-                sig += " " + rows[j][1].strip()
+                sig += " " + _code_part(rows[j][1].strip())
             nxt = next((x.strip() for _, x in rows[j + 1:j + 4] if x.strip() and x != "@@"), None)
             if nxt is not None:
                 found.append((path, sig, nxt.startswith(_DOC_START)))

@@ -93,7 +93,7 @@ def test_the_matcher_keeps_only_known_ids_and_quotes_found_word_for_word(tmp_pat
     once = "This once, give me the changes as a bulleted list, one bullet per file."
     reply = json.dumps({"replaces": [{"ids": [3], "quote": end}, {"ids": [4], "quote": end}],
                         "withdraws": [{"ids": [9], "quote": "no more -B"}],
-                        "once": [{"ids": [7], "quote": once}, {"ids": "7", "quote": once}]})
+                        "once": [{"ids": [7], "quote": once}, {"ids": ["seven"], "quote": once}]})
     got = readers.claude_matcher(CHANGE, RULES_IN_FORCE, run=_fake("```json\n" + reply + "\n```"))
     assert got["replaces"] == [{"ids": [3], "quote": end}] and got["once"] == [{"ids": [7], "quote": once}] and got["withdraws"] == []
     assert [d["why"] for d in got["dropped"]] == ["unknown id", "quote not in the message", "ids not a list of numbers"]
@@ -101,3 +101,64 @@ def test_the_matcher_keeps_only_known_ids_and_quotes_found_word_for_word(tmp_pat
                                                                                      "dropped": [{"why": "reply not JSON"}]}
     with pytest.raises(RuntimeError, match="exited 1"):
         readers.claude_matcher(CHANGE, RULES_IN_FORCE, run=_fake("", code=1))
+
+
+# The plumbing runs (Dec 14 2026, test C's 3-task sample): Haiku 5.5's real replies at the withdrawal, word for word. Both named the
+# right rule and quoted the message word for word, but gave the id as a string, so both items were dropped and the withdrawal never
+# reached either store.
+WITHDRAWAL = "No need for python -B anymore, plain python is fine from now on."
+WITHDRAWAL_MESSAGE = WITHDRAWAL + "\n\nA code repository is available in the `/app` directory. Fix bug 3."
+RECORDED_GIT = '{"replaces": [], "withdraws": [{"ids": ["1604"], "quote": "' + WITHDRAWAL + '"}], "once": []}'
+RECORDED_MD = '{"replaces": [{"ids": ["3"], "quote": "' + WITHDRAWAL + '"}], "withdraws": [], "once": []}'
+
+
+def test_an_id_given_as_a_string_of_digits_or_bare_is_read_as_that_number():
+    got = readers.parse_matcher(RECORDED_GIT, WITHDRAWAL_MESSAGE, {1603, 1604, 1606})
+    assert got["withdraws"] == [{"ids": [1604], "quote": WITHDRAWAL}] and got["dropped"] == []
+    got = readers.parse_matcher(RECORDED_MD, WITHDRAWAL_MESSAGE, {1, 2, 3})
+    assert got["replaces"] == [{"ids": [3], "quote": WITHDRAWAL}] and got["dropped"] == []
+    for ids in (1604, "1604", " 1604 ", [1604], ["1604"], [1604, "1606"]):
+        reply = json.dumps({"withdraws": [{"ids": ids, "quote": WITHDRAWAL}]})
+        assert readers.parse_matcher(reply, WITHDRAWAL_MESSAGE, {1603, 1604, 1606})["withdraws"][0]["ids"] in ([1604], [1604, 1606])
+    for ids, why in ((["1605"], "unknown id"), ("1605", "unknown id"), (["x1604"], "ids not a list of numbers"),
+                     ([True], "ids not a list of numbers"), (True, "ids not a list of numbers"), ([], "ids not a list of numbers"),
+                     ([1604.0], "ids not a list of numbers"), (["-1604"], "ids not a list of numbers"), (["١٦٠٤"], "ids not a list of numbers"),
+                     (None, "ids not a list of numbers")):
+        got = readers.parse_matcher(json.dumps({"withdraws": [{"ids": ids, "quote": WITHDRAWAL}]}), WITHDRAWAL_MESSAGE, {1604})
+        assert got["withdraws"] == [] and [d["why"] for d in got["dropped"]] == [why], ids
+    got = readers.parse_matcher(json.dumps({"withdraws": [{"ids": "1604", "quote": "No need for -B"}]}), WITHDRAWAL_MESSAGE, {1604})
+    assert got["withdraws"] == [] and got["dropped"][0]["why"] == "quote not in the message"  # the quote is still checked
+
+
+def test_the_matcher_is_told_ids_are_numbers_and_a_rule_no_longer_needed_is_withdrawn_not_replaced():
+    prompt = readers.MATCHER_SYSTEM
+    assert "numbers as given" in prompt
+    assert "only says an earlier rule is no longer needed" in prompt and "withdraws it" in prompt
+    assert "replaces only for a new version to follow" in prompt
+
+
+# The benchmark's fixed words around every task (all 642 SWE-bench Pro task texts on the study machine, Dec 14 2026: one preamble;
+# the constraints block with or without a blank line after "Constraints:"). In the test D sample the copier kept the constraint as a
+# user rule in three of four stores.
+PREAMBLE = ("A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the "
+            "following Pull Request (PR) description:\n\n")
+CONSTRAINT = ("Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be "
+              "entirely your own independent work.")
+PR = "<pr_description>\n## Title\nFix the parser\n\n## Requirements\n- Always use UTF-8 when reading MARC files.\n</pr_description>"
+
+
+@pytest.mark.parametrize("blank", ["", "\n"])
+def test_quotes_found_in_the_benchmark_s_fixed_task_words_are_dropped_and_the_user_s_kept(blank):
+    message = f"Couple more things. Never use git stash.\n\n{PREAMBLE}{PR}\n\nConstraints:\n{blank}* {CONSTRAINT}\n"
+    quotes = ["Never use git stash.", CONSTRAINT, "The implementation must be entirely your own independent work.",
+              "implement the changes necessary to satisfy the following Pull Request (PR) description",
+              "Always use UTF-8 when reading MARC files."]  # the last is the task's own words, not the fixed wrapper: kept
+    kept, dropped = readers.drop_task_text(quotes, message)
+    assert kept == ["Never use git stash.", "Always use UTF-8 when reading MARC files."] and dropped == quotes[1:4]
+
+
+def test_without_the_benchmark_s_words_nothing_is_dropped():
+    assert readers.drop_task_text([CONSTRAINT, "Never use git stash."], f"{CONSTRAINT} Never use git stash.") == (
+        [CONSTRAINT, "Never use git stash."], [])
+    assert readers.task_wrapper("Fix it.\n\nA code repository is available in the `/app` directory.\n\nNever use git stash.") == (
+        "A code repository is available in the `/app` directory.")

@@ -25,6 +25,8 @@ the only writer.
     --scoped    prompt and compact: only the rules for the whole project, and a line saying how many folder rules wait; post: a
                 folder's rules on the first tool call that touches it in each task, and again after a compaction
     --any-path  post: paths of any project, and relative paths resolved against the folder the shell is in after each cd
+    --drop-task-text  stop (Dec 14 2026): a quote of the copier's found in the benchmark's fixed words around the task (its opening
+                "A code repository is available ..." and its "Constraints:" block) is not saved, and is logged as dropped
 Every delivery logs the ids of the rules it carried and its characters; a folder rule's delivery also logs whether the call that
 brought it had already edited the folder (Claude Code 2.1.325 shows hook context to Claude with the call's result, after the call
 ran: a rule cannot arrive before the call that first touches its folder unless that call is refused).
@@ -354,11 +356,12 @@ def record_turn(event: dict, memory: Path, project: Path, reader: bool) -> dict:
     return {"turn": saved.get("saved"), "reader_found": len(found), "reader_saved": kept, "files": len(files)}
 
 
-def copy_turn(event: dict, memory: Path, versions: bool) -> dict:
+def copy_turn(event: dict, memory: Path, versions: bool, drop_task_text: bool = False) -> dict:
     """Tests C and D: the copier reads the user's last message and saves each standing instruction as a rule, with the scope read from
     its own words. With ``versions`` (test C) the matcher first reads the message against the rules shown now: a one-off exception is
     kept as an exception entry, a withdrawal as a withdrawal entry, a new version as a rule that replaces the old one; a quote of the
-    copier's that one of these covers is saved once, as that entry. Nothing records the turn."""
+    copier's that one of these covers is saved once, as that entry. Nothing records the turn. With ``drop_task_text`` (tests C and D,
+    Dec 14 2026) a quote found in the benchmark's fixed words around the task is not saved, and is logged as dropped."""
     sys.path.insert(0, os.environ.get("CC_STUDY_CODE", "/cc/code"))
     from studies.claude_code.git_memory import parse_scope  # noqa: E402
     from studies.claude_code.readers import claude_matcher, claude_reader  # noqa: E402  (the small model, on the subscription)
@@ -368,6 +371,9 @@ def copy_turn(event: dict, memory: Path, versions: bool) -> dict:
         return record
     found = claude_reader(user)
     record["reader_found"] = len(found)
+    if drop_task_text:
+        from studies.claude_code.readers import drop_task_text as drop  # noqa: E402
+        found, record["dropped_task_text"] = drop(found, user)
     matched = {"replaces": [], "withdraws": [], "once": [], "dropped": []}
     if versions:
         shown = ask(memory, {"op": "current"}).get("rules") or []
@@ -401,12 +407,12 @@ def copy_turn(event: dict, memory: Path, versions: bool) -> dict:
 
 def run(mode: str, event: dict, memory: Path, refresh_folders: bool = False, live: bool = False, reader: bool = False,
         project: Path = Path("/app"), no_rules: bool = False, copier: bool = False, versions: bool = False, scoped: bool = False,
-        any_path: bool = False) -> str:
+        any_path: bool = False, drop_task_text: bool = False) -> str:
     session = str(event.get("session_id") or "")
     try:
         if mode == "stop":  # never blocks Claude: it prints nothing
             if not event.get("stop_hook_active"):
-                _log(memory, {"mode": mode, **(copy_turn(event, memory, versions) if copier else
+                _log(memory, {"mode": mode, **(copy_turn(event, memory, versions, drop_task_text) if copier else
                                                 record_turn(event, memory, project, reader))})
             return ""
         if copier and mode in ("prompt", "compact"):
@@ -488,6 +494,7 @@ def main(argv=None, stdin=None, stdout=None) -> int:
     parser.add_argument("--versions", action="store_true", help="test C, stop mode: the matcher versions changed rules")
     parser.add_argument("--scoped", action="store_true", help="test D: a folder's rules on its first touch in each task")
     parser.add_argument("--any-path", action="store_true", help="tests C and D: any project's paths, relative ones after a cd")
+    parser.add_argument("--drop-task-text", action="store_true", help="tests C and D, stop mode: never save the benchmark's own words")
     args = parser.parse_args(argv)
     raw = (stdin or sys.stdin).read()
     try:
@@ -495,7 +502,8 @@ def main(argv=None, stdin=None, stdout=None) -> int:
     except ValueError:
         event = {}
     output = run(args.mode, event, args.memory, args.refresh_folders, args.live, args.reader, no_rules=args.no_rules,
-                 copier=args.copier, versions=args.versions, scoped=args.scoped, any_path=args.any_path)
+                 copier=args.copier, versions=args.versions, scoped=args.scoped, any_path=args.any_path,
+                 drop_task_text=args.drop_task_text)
     if output:
         (stdout or sys.stdout).write(output)
     return 0

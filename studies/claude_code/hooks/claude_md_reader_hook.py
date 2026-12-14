@@ -19,6 +19,8 @@ Tests C and D (Dec 13 2026) add two modes, each with the same copier:
     --folders  test D's fifth setup: a rule for the whole project goes to CLAUDE.md as before; a rule about a folder (its scope read
                from its own words, studies.claude_code.git_memory.parse_scope) goes to .claude/rules/user-rules--<folder>.md with a
                paths header, which Claude Code loads when Claude opens a matching file.
+    --drop-task-text  tests C and D, every copier mode (Dec 14 2026): a quote found in the benchmark's fixed words around the task
+               (studies.claude_code.readers.drop_task_text) is not kept, and is logged as dropped.
 
     python3 -B claude_md_reader_hook.py --project /app --log /cc/reader/claude-md-reader.jsonl < stop-hook-input.json
 """
@@ -113,17 +115,29 @@ def add_instructions(claude_md: Path, instructions: list[str], similar=None, thr
     return {"added": added, "skipped": skipped}
 
 
+# Words that only say a rule is no longer needed: a "replaces" whose quote says this gives no new version to follow, so the replacing
+# copier treats it as a withdrawal (Dec 14 2026: Haiku 5.5 called "No need for python -B anymore, plain python is fine from now on."
+# a replacement of the -B line, which would have rewritten the line to the withdrawal's words instead of deleting it).
+NO_LONGER_NEEDED = re.compile(r"\b(no need|no longer|not needed|(do not|don'?t|doesn'?t|does not) need|needn'?t)\b|\bany ?more\b",
+                              re.I)
+
+
 def replace_instructions(claude_md: Path, instructions: list[str], match, message: str = "") -> dict:
     """Test C's fifth setup: the lines under HEADING_CURRENT, edited in place by the matcher's result (``match(message, rules)``,
     rules numbered 1, 2, ... in the file's order; not asked while the file holds none): a new version takes its old line's place (a
-    second old line it replaces is deleted), a withdrawn line is deleted, a one-off exception writes nothing. The copier's quotes
-    that none of these covers are then added as add_instructions adds them."""
+    second old line it replaces is deleted), a withdrawn line is deleted, a one-off exception writes nothing. A "replaces" whose words
+    only say the rule is no longer needed (NO_LONGER_NEEDED) is a withdrawal: its lines are deleted. The copier's quotes that none of
+    these covers are then added as add_instructions adds them."""
     text = claude_md.read_text(errors="replace") if claude_md.exists() else ""
     kept = kept_lines(text, HEADING_CURRENT)
     rules = [{"id": i, "text": line, "scope": ""} for i, line in enumerate(kept, start=1)]
     matched = match(message, rules) if (match and rules) else {"replaces": [], "withdraws": [], "once": [], "dropped": []}
-    new_text, removed, replaced = {}, set(), {}
+    new_text, removed, replaced, withdrawn_as_replaces = {}, set(), {}, []
     for item in matched.get("replaces", []):
+        if NO_LONGER_NEEDED.search(item["quote"]):
+            removed.update(item["ids"])
+            withdrawn_as_replaces.append(item["quote"])
+            continue
         first, *rest = item["ids"]
         new_text[first] = " ".join(item["quote"].split())
         replaced[str(first)] = new_text[first]
@@ -154,7 +168,7 @@ def replace_instructions(claude_md: Path, instructions: list[str], match, messag
         _write(claude_md, lines)
     return {"added": added, "skipped": skipped, "replaced": replaced,
             "removed": [kept[i - 1] for i in sorted(removed) if i not in new_text],
-            "once": [m["quote"] for m in matched.get("once", [])], "matcher": matched}
+            "withdrawn_as_replaces": withdrawn_as_replaces, "once": [m["quote"] for m in matched.get("once", [])], "matcher": matched}
 
 
 def _globs(scope: str) -> list[str]:
@@ -193,9 +207,11 @@ def add_scoped(project: Path, instructions: list[str]) -> dict:
     return {"added": added, "skipped": skipped, "scopes": {s: len(r) for s, r in by_scope.items()}}
 
 
-def run(event: dict, project: Path, log: Path, read=None, turn_of=None, mode: str = "append", match=None) -> dict:
+def run(event: dict, project: Path, log: Path, read=None, turn_of=None, mode: str = "append", match=None,
+        drop_task_text: bool = False) -> dict:
     """One Stop event: read the user's last message and keep its standing instructions. Returns what it did (also logged).
-    ``mode``: "append" (November), "replace" (test C's fifth setup) or "folders" (test D's fifth setup)."""
+    ``mode``: "append" (November), "replace" (test C's fifth setup) or "folders" (test D's fifth setup). ``drop_task_text`` (tests C
+    and D): a quote found in the benchmark's fixed words around the task is not kept, and is logged as dropped."""
     record = {"time": time.time(), "session": str(event.get("session_id") or "")}
     try:
         if event.get("stop_hook_active"):
@@ -213,18 +229,23 @@ def run(event: dict, project: Path, log: Path, read=None, turn_of=None, mode: st
             _code_path()
             from studies.claude_code.readers import claude_reader as read  # noqa: E402  (the small model, on the subscription)
         found = read(user)
+        count = len(found)  # what the reader found, before any quote of the benchmark's own words is dropped
+        if drop_task_text:
+            _code_path()
+            from studies.claude_code.readers import drop_task_text as drop  # noqa: E402
+            found, record["dropped_task_text"] = drop(found, user)
         if mode == "replace":
             if match is None:
                 _code_path()
                 from studies.claude_code.readers import claude_matcher as match  # noqa: E402
             done = replace_instructions(project / "CLAUDE.md", found, match, message=user)
-            record.update({"found": len(found), **done})
+            record.update({"found": count, **done})
         elif mode == "folders":
             done = add_scoped(project, found)
-            record.update({"found": len(found), **done})
+            record.update({"found": count, **done})
         else:
             done = add_instructions(project / "CLAUDE.md", found)
-            record.update({"found": len(found), "added": done["added"], "skipped": done["skipped"]})
+            record.update({"found": count, "added": done["added"], "skipped": done["skipped"]})
         return record
     except Exception as error:  # the reader failing must never stop Claude: log it
         record["error"] = f"{type(error).__name__}: {error}"[:300]
@@ -243,6 +264,7 @@ def main(argv=None, stdin=None) -> int:
     parser.add_argument("--log", type=Path, default=Path("/cc/reader/claude-md-reader.jsonl"))
     parser.add_argument("--replace", action="store_true", help="test C: changed lines rewritten, withdrawn ones deleted")
     parser.add_argument("--folders", action="store_true", help="test D: folder rules in path-scoped .claude/rules files")
+    parser.add_argument("--drop-task-text", action="store_true", help="tests C and D: never keep the benchmark's own words")
     args = parser.parse_args(argv)
     raw = (stdin or sys.stdin).read()
     try:
@@ -250,7 +272,7 @@ def main(argv=None, stdin=None) -> int:
     except ValueError:
         event = {}
     run(event if isinstance(event, dict) else {}, args.project, args.log,
-        mode="replace" if args.replace else "folders" if args.folders else "append")
+        mode="replace" if args.replace else "folders" if args.folders else "append", drop_task_text=args.drop_task_text)
     return 0
 
 

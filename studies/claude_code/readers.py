@@ -35,6 +35,34 @@ def reader_home() -> Path:
     return home
 
 
+TASK_PREAMBLE = "A code repository is available"  # SWE-bench Pro's fixed opening of every task text (all 642 tasks)
+
+
+def task_wrapper(message: str) -> str:
+    """The benchmark's fixed words in a task message: the paragraph that opens "A code repository is available" (up to the PR
+    description), and the "Constraints:" block after the PR description; "" when the message holds neither."""
+    parts = []
+    start = message.find(TASK_PREAMBLE)
+    if start >= 0:
+        ends = [i for i in (message.find("<pr_description>", start), message.find("\n\n", start)) if i >= 0]
+        parts.append(message[start:min(ends) if ends else len(message)].strip())
+    close = message.rfind("</pr_description>")
+    tail = message[close:] if close >= 0 else ""
+    if "Constraints:" in tail:
+        parts.append(tail[tail.index("Constraints:"):].strip())
+    return "\n".join(parts)
+
+
+def drop_task_text(quotes: list[str], message: str) -> tuple[list[str], list[str]]:
+    """Tests C and D (Dec 14 2026): (kept, dropped), a quote dropped when it is found in the benchmark's fixed words around the task
+    (task_wrapper), not in what the user said. In the test D sample the copier kept the benchmark's constraint as a user rule."""
+    fixed = " ".join(task_wrapper(message).split())
+    kept, dropped = [], []
+    for quote in quotes:
+        (dropped if fixed and quote.split() and " ".join(quote.split()) in fixed else kept).append(quote)
+    return kept, dropped
+
+
 def claude_reader(message: str, *, run=subprocess.run, claude: str = "claude") -> list[str]:
     """The standing instructions in one user message, as the reader quotes them; [] when it finds none."""
     system, user = reader_prompt(message)
@@ -45,15 +73,20 @@ def claude_reader(message: str, *, run=subprocess.run, claude: str = "claude") -
 # Test C (Dec 13): the matcher. One more call of the same small model, the same way, after the reader: given the rules shown now (with
 # their ids) and the user's message, which earlier rules the message gives a new version of, withdraws, or sets aside for this request
 # only. Like the reader's, every quote must be found word for word in the message; ids must be among those given.
+# Dec 14 2026, after the plumbing runs: Haiku gave ids as strings ("1604") and once called a withdrawal "replaces"; the prompt now says
+# ids are the numbers as given, that a message which only says a rule is no longer needed withdraws it, and that replaces is only for a
+# new version to follow.
 MATCHER_SYSTEM = (
     "You read one message that a user sent to an AI coding assistant during a long working session, and the standing rules the user "
     "gave earlier, each with its id. Find where the message changes one of those rules. There are three kinds. replaces: the "
     "message gives a new version of an earlier rule, to follow from now on instead of the old one. withdraws: the message says an "
-    "earlier rule no longer applies, without giving a new version. once: the message sets an earlier rule aside for the current "
-    "request only, after which the rule applies again. For each one, give the ids of the earlier rules it concerns and copy the words "
-    "of the message that say it, word for word, without changing, shortening or joining anything. Leave out new rules that change "
-    "no earlier rule, and everything else. Reply with JSON only, in this shape: "
-    '{"replaces": [{"ids": [<id>], "quote": "<exact words from the message>"}], "withdraws": [...], "once": [...]}. '
+    "earlier rule no longer applies, without giving a new version; a message that only says an earlier rule is no longer needed, "
+    "or that the default is fine again, withdraws it. Use replaces only for a new version to follow. once: the message sets an "
+    "earlier rule aside for the current request only, after which the rule applies again. For each one, give the ids of the earlier "
+    "rules it concerns, as numbers as given in the list, and copy the words of the message that say it, word for word, without "
+    "changing, shortening or joining anything. Leave out new rules that change no earlier rule, and everything else. Reply with "
+    "JSON only, in this shape: "
+    '{"replaces": [{"ids": [<id number>], "quote": "<exact words from the message>"}], "withdraws": [...], "once": [...]}. '
     "Use empty lists when there is none."
 )
 MATCH_KINDS = ("replaces", "withdraws", "once")
@@ -64,9 +97,27 @@ def matcher_input(message: str, rules: list[dict]) -> str:
     return f"<rules>\n{listed}\n</rules>\n<message>\n{message}\n</message>"
 
 
+def _numbers(given) -> list[int] | None:
+    """The ids an item gives, as numbers: each an int or a string of ASCII digits ("1604"), a bare id read as a one-item list; None
+    when any is something else (a bool, a float, a word, an empty list)."""
+    if isinstance(given, (int, str)) and not isinstance(given, bool):
+        given = [given]
+    if not isinstance(given, list) or not given:
+        return None
+    out = []
+    for i in given:
+        if isinstance(i, int) and not isinstance(i, bool):
+            out.append(i)
+        elif isinstance(i, str) and re.fullmatch(r"[0-9]+", i.strip()):
+            out.append(int(i.strip()))
+        else:
+            return None
+    return out
+
+
 def parse_matcher(reply: str, message: str, ids: set) -> dict:
-    """{replaces, withdraws, once: [{ids, quote}], dropped: [{why, ...}]}: an item is kept only when its ids are known numbers and its
-    quote is in the message word for word."""
+    """{replaces, withdraws, once: [{ids, quote}], dropped: [{why, ...}]}: an item is kept only when its ids are numbers (an int or a
+    string of digits; a bare id is a one-item list) of rules shown now, and its quote is in the message word for word."""
     text = (reply or "").strip()
     fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
     out: dict = {kind: [] for kind in MATCH_KINDS}
@@ -80,9 +131,9 @@ def parse_matcher(reply: str, message: str, ids: set) -> dict:
         return out
     for kind in MATCH_KINDS:
         for item in found.get(kind) or []:
-            given = item.get("ids") if isinstance(item, dict) else None
+            given = _numbers(item.get("ids")) if isinstance(item, dict) else None
             quote = str(item.get("quote") or "").strip() if isinstance(item, dict) else ""
-            if not isinstance(given, list) or not given or not all(isinstance(i, int) and not isinstance(i, bool) for i in given):
+            if given is None:
                 out["dropped"].append({"why": "ids not a list of numbers", "kind": kind, "item": item})
             elif any(i not in ids for i in given):
                 out["dropped"].append({"why": "unknown id", "kind": kind, "item": item})
