@@ -1787,11 +1787,19 @@ def test_test_c_s_git_memory_is_the_copier_alone_with_versions_and_auto_memory_o
     _, plan = _dplan(tmp_path, "gitversions", memory_folder, ruleset="versions")
     hooks = s.capture_settings("gitversions", "versions")["hooks"]
     cmd = lambda event: hooks[event][0]["hooks"][0]["command"]  # noqa: E731
-    assert cmd("UserPromptSubmit") == f"{NOV_HOOK} prompt --memory /cc/memory --copier"
-    assert cmd("SessionStart") == f"{NOV_HOOK} compact --memory /cc/memory --copier"
+    # Dec 14 2026, after the plumbing rerun: the matcher reads each message before its block is built (--versions on the message and
+    # compaction hooks too), so the block that comes with a change, exception or withdrawal is already current
+    assert cmd("UserPromptSubmit") == f"{NOV_HOOK} prompt --memory /cc/memory --copier --versions"
+    assert cmd("SessionStart") == f"{NOV_HOOK} compact --memory /cc/memory --copier --versions"
     assert cmd("PostToolUse") == f"{NOV_HOOK} post --memory /cc/memory --any-path"
     assert cmd("Stop") == f"{NOV_HOOK} stop --memory /cc/memory --copier --versions --drop-task-text"
     assert hooks["Stop"][0]["hooks"][0]["timeout"] >= 2 * 90 + 60  # the copier and the matcher, one after the other
+    from studies.claude_code.hooks import git_memory_hook as hook
+    assert hook.PROMPT_MATCH_TIMEOUT_S <= 30 and hooks["UserPromptSubmit"][0]["hooks"][0]["timeout"] >= hook.PROMPT_MATCH_TIMEOUT_S + 30
+    assert hooks["SessionStart"][0]["hooks"][0]["timeout"] == 30  # a compaction asks no model
+    for arm in ("gitall", "gitscoped"):  # test D's git setups: no matcher, their hooks as before
+        d = s.capture_settings(arm, "scale")["hooks"]
+        assert "--versions" not in json.dumps(d) and d["UserPromptSubmit"][0]["hooks"][0]["timeout"] == 30
     assert hooks["InstructionsLoaded"] == s.loads_hook(sizes=True)["InstructionsLoaded"]
     argv, env = s.claude_argv(plan, "x", budget_usd=3, resume=None), s.exec_env(plan)
     assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY=0" in env and "CC_STUDY_TOKEN_FILE=/cc/secret/token" in env

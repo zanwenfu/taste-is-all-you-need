@@ -21,7 +21,14 @@ the only writer.
                 names no save tool; stop: the copier's quotes saved as rules, each with the scope read from its own words, no turn
                 record
     --versions  stop: the matcher also reads the message against the rules shown now; a new version replaces the old one, a
-                withdrawal takes a rule out of what is shown, a one-off exception is kept for the record and never shown
+                withdrawal takes a rule out of what is shown, a one-off exception is kept for the record and never shown.
+                prompt (Dec 14 2026, after the plumbing rerun, whose block came with the withdrawal and still listed the withdrawn
+                rule): the matcher reads the message BEFORE its block is built, with a short timeout (PROMPT_MATCH_TIMEOUT_S), and
+                its entries are saved first, so the block that comes with a change, an exception or a withdrawal is already current;
+                a rule the message sets aside this once is left out of this task's blocks (as the best case's head leaves it out).
+                The match is kept for the stop, which then does not ask the matcher again. If the matcher fails or does not answer
+                in time, the block is built from the store as it stands and the stop matches as before (logged as match_fallback).
+                compact: a rule set aside by the current task's message stays out after a compaction within that task
     --scoped    prompt and compact: only the rules for the whole project, and a line saying how many folder rules wait; post: a
                 folder's rules on the first tool call that touches it in each task, and again after a compaction
     --any-path  post: paths of any project, and relative paths resolved against the folder the shell is in after each cd
@@ -64,6 +71,9 @@ COPIER_HEADER = ("Standing rules from the project memory, current versions only.
 COPIER_TOOLS = ("The project memory also holds notes on the code: a file's notes arrive when you first open it; for anything else use "
                 "the memory_search and memory_fetch tools.")
 SCOPED_HEADER = "Standing rules from the project memory for what you just touched. Follow every one exactly."
+PROMPT_MATCH_TIMEOUT_S = 20  # test C's message hook: the matcher's call (about 2 s in the plumbing rerun) inside the hook's 60 s
+MATCHED = "matched.json"  # test C: the match made at the message, per session, for its stop
+NO_MATCH = {"replaces": [], "withdraws": [], "once": [], "dropped": []}
 MEMORY_FILES = ("CLAUDE.md", "CLAUDE.local.md", ".claude")
 _PATHISH = re.compile(r"(?:/app/)?((?:openlibrary|scripts|tests|conf|static|vendor|infogami)(?:/[\w.\-]+)+)")
 PROJECT = "/app"
@@ -252,11 +262,11 @@ def _log(memory: Path, record: dict) -> None:
         pass
 
 
-def copier_text(memory: Path, scoped: bool = False) -> tuple:
+def copier_text(memory: Path, scoped: bool = False, leave_out=frozenset()) -> tuple:
     """Tests C and D: what the copier-only memory shows with a message or after a compaction (the rules shown now under their own
     header; with ``scoped``, the whole project's rules and a line saying how many folder rules wait), the ids shown, and how many
-    wait."""
-    rules = ask(memory, {"op": "current"}).get("rules") or []
+    wait. ``leave_out`` (test C): the rules the current task's message sets aside this once."""
+    rules = [r for r in ask(memory, {"op": "current"}).get("rules") or [] if r["id"] not in leave_out]
     shown = [r for r in rules if not scoped or not r.get("scope")]
     waiting = len(rules) - len(shown)
     text = (COPIER_HEADER + "\n" + "".join(f"- {r['text']}\n" for r in shown) + "\n" if shown else "")
@@ -356,12 +366,86 @@ def record_turn(event: dict, memory: Path, project: Path, reader: bool) -> dict:
     return {"turn": saved.get("saved"), "reader_found": len(found), "reader_saved": kept, "files": len(files)}
 
 
+def _message_key(message: str) -> str:
+    import hashlib
+    return hashlib.sha256(" ".join(str(message or "").split()).encode()).hexdigest()
+
+
+def _load_matched(memory: Path) -> dict:
+    try:
+        return json.loads((memory / MATCHED).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _keep_matched(memory: Path, session: str, entry) -> None:
+    """Test C: the match made at this session's current message (None: taken by its stop)."""
+    data = _load_matched(memory)
+    if entry is None:
+        data.pop(session, None)
+    else:
+        data[session] = entry
+    (memory / MATCHED).write_text(json.dumps(data))
+
+
+def set_aside(memory: Path, session: str) -> set:
+    """Test C: the rules the current task's message sets aside this once, as matched at the message (until its stop)."""
+    entry = _load_matched(memory).get(session) or {}
+    return {i for item in (entry.get("matched") or {}).get("once", []) for i in item["ids"]}
+
+
+def save_matches(memory: Path, matched: dict) -> list:
+    """Test C: the matcher's entries, in this order: each exception, each withdrawal, each new version (replacing the old one)."""
+    sys.path.insert(0, os.environ.get("CC_STUDY_CODE", "/cc/code"))
+    from studies.claude_code.git_memory import parse_scope  # noqa: E402
+    saved = []
+    requests = ([{"kind": "exception", "source": "matcher", "text": m["quote"], "about": m["ids"]} for m in matched.get("once", [])]
+                + [{"kind": "withdrawal", "source": "matcher", "text": m["quote"], "withdraws": m["ids"]} for m in matched.get("withdraws", [])]
+                + [{"kind": "rule", "source": "matcher", "text": m["quote"], "scope": parse_scope(m["quote"]), "replaces": m["ids"]}
+                   for m in matched.get("replaces", [])])
+    for request in requests:
+        reply = ask(memory, {"op": "save", **request})
+        if "error" in reply:
+            raise RuntimeError(f"not saved: {reply['error']}")
+        if "saved" in reply:
+            saved.append(reply["saved"])
+    return saved
+
+
+def match_first(event: dict, memory: Path, session: str) -> dict:
+    """Test C's message hook: the matcher reads the user's message against the rules shown now, and its entries are saved, before
+    the message's block is built; the match is kept for the stop. If the matcher fails or does not answer in PROMPT_MATCH_TIMEOUT_S,
+    nothing is saved and the stop matches as before (the old order). Returns what to log."""
+    message = str(event.get("prompt") or "")
+    began = time.time()
+    try:
+        shown = (ask(memory, {"op": "current"}).get("rules") or []) if message.strip() else []
+        matched = dict(NO_MATCH)
+        if shown:  # nothing to change before the first rule is kept
+            sys.path.insert(0, os.environ.get("CC_STUDY_CODE", "/cc/code"))
+            from studies.claude_code.readers import claude_matcher  # noqa: E402  (the small model, on the subscription)
+            matched = claude_matcher(message, shown, timeout=PROMPT_MATCH_TIMEOUT_S)
+    except Exception as error:  # the old order: the stop asks the matcher
+        reason = f"{type(error).__name__}: {error}"[:300]
+        _keep_matched(memory, session, {"key": _message_key(message), "fallback": reason})
+        return {"match_fallback": reason, "match_s": round(time.time() - began, 2)}
+    _keep_matched(memory, session, {"key": _message_key(message), "matched": matched})
+    record = {"matched_first": matched, "match_s": round(time.time() - began, 2)}
+    try:
+        record["match_saved"] = save_matches(memory, matched)
+    except Exception as error:  # logged; the block is still built and the stop does not ask again
+        record["match_save_error"] = f"{type(error).__name__}: {error}"[:300]
+    return record
+
+
 def copy_turn(event: dict, memory: Path, versions: bool, drop_task_text: bool = False) -> dict:
     """Tests C and D: the copier reads the user's last message and saves each standing instruction as a rule, with the scope read from
-    its own words. With ``versions`` (test C) the matcher first reads the message against the rules shown now: a one-off exception is
+    its own words. With ``versions`` (test C) the matcher reads the message against the rules shown now: a one-off exception is
     kept as an exception entry, a withdrawal as a withdrawal entry, a new version as a rule that replaces the old one; a quote of the
-    copier's that one of these covers is saved once, as that entry. Nothing records the turn. With ``drop_task_text`` (tests C and D,
-    Dec 14 2026) a quote found in the benchmark's fixed words around the task is not saved, and is logged as dropped."""
+    copier's that one of these covers is saved once, as that entry. Since Dec 14 2026 the message hook matches first (match_first):
+    when it matched this same message, its match is used and nothing is asked or saved again; otherwise the matcher is asked here,
+    as before. Nothing records the turn. With ``drop_task_text`` (tests C and D, Dec 14 2026) a quote found in the benchmark's fixed
+    words around the task is not saved, and is logged as dropped."""
     sys.path.insert(0, os.environ.get("CC_STUDY_CODE", "/cc/code"))
     from studies.claude_code.git_memory import parse_scope  # noqa: E402
     from studies.claude_code.readers import claude_matcher, claude_reader  # noqa: E402  (the small model, on the subscription)
@@ -374,11 +458,21 @@ def copy_turn(event: dict, memory: Path, versions: bool, drop_task_text: bool = 
     if drop_task_text:
         from studies.claude_code.readers import drop_task_text as drop  # noqa: E402
         found, record["dropped_task_text"] = drop(found, user)
-    matched = {"replaces": [], "withdraws": [], "once": [], "dropped": []}
+    matched = dict(NO_MATCH)
     if versions:
-        shown = ask(memory, {"op": "current"}).get("rules") or []
-        if shown:  # nothing to change before the first rule is kept
-            matched = claude_matcher(user, shown)
+        session = str(event.get("session_id") or "")
+        early = _load_matched(memory).get(session) or {}
+        _keep_matched(memory, session, None)
+        if early.get("key") == _message_key(user) and "matched" in early:
+            matched, record["matched_at"] = early["matched"], "prompt"
+        else:
+            if early.get("fallback"):
+                record["prompt_fallback"] = early["fallback"]
+            shown = ask(memory, {"op": "current"}).get("rules") or []
+            if shown:  # nothing to change before the first rule is kept
+                matched = claude_matcher(user, shown)
+            record["matched_at"] = "stop"
+            record["saved"] += save_matches(memory, matched)
         record["matcher"] = matched
 
     def save(request: dict) -> None:
@@ -390,12 +484,6 @@ def copy_turn(event: dict, memory: Path, versions: bool, drop_task_text: bool = 
         else:
             record["skipped"].append(request["text"])
     quotes = [m["quote"] for kind in ("once", "withdraws", "replaces") for m in matched.get(kind, [])]
-    for item in matched.get("once", []):
-        save({"kind": "exception", "source": "matcher", "text": item["quote"], "about": item["ids"]})
-    for item in matched.get("withdraws", []):
-        save({"kind": "withdrawal", "source": "matcher", "text": item["quote"], "withdraws": item["ids"]})
-    for item in matched.get("replaces", []):
-        save({"kind": "rule", "source": "matcher", "text": item["quote"], "scope": parse_scope(item["quote"]), "replaces": item["ids"]})
     for quote in found:
         if any(quote == q or quote in q or q in quote for q in quotes):
             continue
@@ -422,8 +510,11 @@ def run(mode: str, event: dict, memory: Path, refresh_folders: bool = False, liv
                 _remember(memory, session, set())  # notes and folder rules come again on their next touch
             if scoped:
                 _update(memory, session, scoped=[], **({"cwd": PROJECT} if mode == "prompt" else {}))
-            text, ids, waiting = copier_text(memory, scoped)
-            _log(memory, {"mode": mode, "chars": len(text), "rule_ids": ids, **({"scoped_waiting": waiting} if scoped else {})})
+            first = match_first(event, memory, session) if versions and mode == "prompt" else {}
+            aside = set_aside(memory, session) if versions else set()
+            text, ids, waiting = copier_text(memory, scoped, leave_out=aside)
+            _log(memory, {"mode": mode, "chars": len(text), "rule_ids": ids, **({"scoped_waiting": waiting} if scoped else {}),
+                          **first, **({"set_aside": sorted(aside)} if aside else {})})
             return _output("UserPromptSubmit" if mode == "prompt" else "SessionStart", text)
         if mode == "prompt":
             if refresh_folders:
@@ -491,7 +582,8 @@ def main(argv=None, stdin=None, stdout=None) -> int:
     parser.add_argument("--reader", action="store_true", help="stop mode: the small reader saves standing rules Claude did not")
     parser.add_argument("--no-rules", action="store_true", help="prompt and compact modes: the pointer line only, never the rules")
     parser.add_argument("--copier", action="store_true", help="tests C and D: the copier is the only writer; its own header")
-    parser.add_argument("--versions", action="store_true", help="test C, stop mode: the matcher versions changed rules")
+    parser.add_argument("--versions", action="store_true",
+                        help="test C: the matcher versions changed rules (stop), and reads each message before its block (prompt)")
     parser.add_argument("--scoped", action="store_true", help="test D: a folder's rules on its first touch in each task")
     parser.add_argument("--any-path", action="store_true", help="tests C and D: any project's paths, relative ones after a cd")
     parser.add_argument("--drop-task-text", action="store_true", help="tests C and D, stop mode: never save the benchmark's own words")

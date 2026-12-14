@@ -1284,12 +1284,14 @@ def git_memory_copier_settings(versions: bool = False, scoped: bool = False, dro
     whole project's rules, and a folder's rules on its first touch in each task); a file's notes on touch, any project's paths; at the
     end of every turn the copier saves the user's standing instructions (with ``versions``, the matcher versions changed rules too:
     two calls of the small model, so a longer timeout; with ``drop_task_text``, a quote found in the benchmark's fixed words around
-    the task is not saved). No turn records, no saves by Claude."""
+    the task is not saved). No turn records, no saves by Claude. With ``versions`` (Dec 14 2026, after the plumbing rerun) the
+    message and compaction hooks get --versions too: the matcher reads each message before its block is built (its own short
+    timeout, inside the message hook's 60 s), so the block that comes with a change, exception or withdrawal is already current."""
     hook = f"python3 -B {CODE_IN_CONTAINER}/studies/claude_code/hooks/git_memory_hook.py"
     memory = f"--memory {MEMORY_IN_CONTAINER}"
-    show, post = "--copier" + (" --scoped" if scoped else ""), "--any-path" + (" --scoped" if scoped else "")
+    show, post = "--copier" + (" --scoped" if scoped else "") + (" --versions" if versions else ""), "--any-path" + (" --scoped" if scoped else "")
     return {"hooks": {
-        "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 30, "command": f"{hook} prompt {memory} {show}"}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 60 if versions else 30, "command": f"{hook} prompt {memory} {show}"}]}],
         "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|Grep|Glob|Bash",
                          "hooks": [{"type": "command", "command": f"{hook} post {memory} {post}", "timeout": 30}]}],
         "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{hook} compact {memory} {show}", "timeout": 30}]}],

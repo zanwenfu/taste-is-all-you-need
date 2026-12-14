@@ -87,6 +87,16 @@ def test_the_matcher_is_asked_like_the_reader_and_sees_each_rule_with_its_id(tmp
     assert seen["input"].index("<rules>") < seen["input"].index("<message>")
 
 
+def test_the_matcher_can_be_given_a_shorter_timeout_and_keeps_the_reader_s_otherwise(tmp_path, monkeypatch):
+    """Test C's message hook (Dec 14 2026) asks the matcher with a short timeout, inside its own; the stop's call is unchanged."""
+    monkeypatch.setenv(readers.READER_HOME_ENV, str(tmp_path / "reader"))
+    short, usual = {}, {}
+    readers.claude_matcher(CHANGE, RULES_IN_FORCE, run=_fake('{"replaces": [], "withdraws": [], "once": []}', seen=short), timeout=20)
+    readers.claude_matcher(CHANGE, RULES_IN_FORCE, run=_fake('{"replaces": [], "withdraws": [], "once": []}', seen=usual))
+    assert short["timeout"] == 20 and usual["timeout"] == readers.READER_TIMEOUT_S
+    assert short["argv"] == usual["argv"] and short["input"] == usual["input"]
+
+
 def test_the_matcher_keeps_only_known_ids_and_quotes_found_word_for_word(tmp_path, monkeypatch):
     monkeypatch.setenv(readers.READER_HOME_ENV, str(tmp_path / "reader"))
     end = "from now on put the line saying which files you changed at the end of your hand-back, not the start."

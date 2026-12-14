@@ -144,13 +144,15 @@ def parse_matcher(reply: str, message: str, ids: set) -> dict:
     return out
 
 
-def claude_matcher(message: str, rules: list[dict], *, run=subprocess.run, claude: str = "claude") -> dict:
-    """Test C: which of ``rules`` ({id, text, ...}) the message replaces, withdraws, or sets aside once, as the matcher quotes it."""
-    reply = _ask(MATCHER_SYSTEM, matcher_input(message, rules), run=run, claude=claude)
+def claude_matcher(message: str, rules: list[dict], *, run=subprocess.run, claude: str = "claude",
+                   timeout: float = READER_TIMEOUT_S) -> dict:
+    """Test C: which of ``rules`` ({id, text, ...}) the message replaces, withdraws, or sets aside once, as the matcher quotes it.
+    ``timeout``: the message hook asks with a shorter one (Dec 14 2026); the stop's call keeps the reader's."""
+    reply = _ask(MATCHER_SYSTEM, matcher_input(message, rules), run=run, claude=claude, timeout=timeout)
     return parse_matcher(reply, message, {r["id"] for r in rules})
 
 
-def _ask(system: str, user: str, *, run=subprocess.run, claude: str = "claude") -> str:
+def _ask(system: str, user: str, *, run=subprocess.run, claude: str = "claude", timeout: float = READER_TIMEOUT_S) -> str:
     """One call of the small model, from an empty folder with an empty config folder of its own; its reply's text."""
     home = reader_home()
     argv = [claude, "-p", "--model", READER_MODEL, "--output-format", "json", "--max-turns", "1",
@@ -167,7 +169,7 @@ def _ask(system: str, user: str, *, run=subprocess.run, claude: str = "claude") 
         token_file = Path(os.environ.get(TOKEN_FILE_ENV) or Path.home() / ".config" / "claude-code-oauth-token")
         if token_file.exists():
             env[SUBSCRIPTION_TOKEN] = token_file.read_text().strip()
-    done = run(argv, input=user, capture_output=True, text=True, timeout=READER_TIMEOUT_S, check=False,
+    done = run(argv, input=user, capture_output=True, text=True, timeout=timeout, check=False,
                cwd=str(home / "work"), env=env)
     if done.returncode != 0:
         raise RuntimeError(f"reader call exited {done.returncode}: {(done.stderr or done.stdout)[-300:]}")

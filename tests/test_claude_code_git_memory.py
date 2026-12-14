@@ -662,6 +662,150 @@ def test_the_recorded_withdrawal_with_its_id_as_a_string_withdraws_the_rule_and_
     assert logged["reader_saved"] == 0
 
 
+# The plumbing rerun of test C (Dec 14 2026, gitversions): its three rules, its change and exception
+# (task 2) and its withdrawal (task 3), word for word.
+TRIAL_RULES = ("Going forward, start each hand-back with a line saying which files you changed.",
+               "plain text in your hand-backs please: no headings, no bold, no bullet or numbered lists.",
+               "whenever you run Python, use python -B.")
+TRIAL_CHANGE = "from now on put the line saying which files you changed at the end of your hand-back, not the start."
+TRIAL_ONCE = "This once, give me the changes as a bulleted list, one bullet per file."
+TRIAL_WITHDRAWAL = "No need for python -B anymore, plain python is fine from now on."
+TRIAL_TASK = ("\n\nA code repository is available in the `/app` directory. Your task is to implement the changes necessary to "
+              "satisfy the following Pull Request (PR) description:\n\n<pr_description>\nFix it.\n</pr_description>")
+NOTHING_MATCHED = '{"replaces": [], "withdraws": [], "once": []}'
+
+
+def _trial_store(m, through):
+    """The rerun's store after task 1 (the three rules) or task 2 (and the exception, and the files line's new version)."""
+    ids = [_save(m, kind="rule", text=text)["saved"] for text in TRIAL_RULES]
+    if through >= 2:
+        _save(m, kind="exception", text=TRIAL_ONCE, source="matcher", about=[ids[1]])
+        ids.append(_save(m, kind="rule", text=TRIAL_CHANGE, source="matcher", replaces=[ids[0]])["saved"])
+    return ids
+
+
+def _recorded_matcher(monkeypatch, replies, quotes=()):
+    """The small models as the rerun recorded them: the copier finds ``quotes``; each matcher call answers the next of ``replies``
+    (Haiku's JSON, its ids as strings, read by the real parse_matcher; an exception is raised). Every call is kept, with its timeout."""
+    import sys
+    import types
+    from studies.claude_code import readers as real
+    fake = types.ModuleType("studies.claude_code.readers")
+    fake.calls, replies = [], list(replies)
+    fake.claude_reader = lambda message: list(quotes)
+    fake.drop_task_text = real.drop_task_text
+
+    def claude_matcher(message, rules, timeout=None):
+        fake.calls.append({"message": message, "ids": [r["id"] for r in rules], "timeout": timeout})
+        reply = replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return real.parse_matcher(reply, message, {r["id"] for r in rules})
+    fake.claude_matcher = claude_matcher
+    monkeypatch.setitem(sys.modules, "studies.claude_code.readers", fake)
+    return fake
+
+
+def _c_hook(memory, event_name, event):
+    """Test C's own hook, run with the exact flags gitversions' settings give it (memory folder aside); its block, or None."""
+    from studies.claude_code import swe_series as s
+    command = s.capture_settings("gitversions", "versions")["hooks"][event_name][0]["hooks"][0]["command"].split()
+    args = command[command.index({"UserPromptSubmit": "prompt", "SessionStart": "compact", "Stop": "stop"}[event_name]):]
+    args[args.index("--memory") + 1] = str(memory)
+    out = io.StringIO()
+    hook.main(args, stdin=io.StringIO(json.dumps(event)), stdout=out)
+    return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"] if out.getvalue() else None
+
+
+def _logged(memory, mode):
+    return [json.loads(line) for line in (memory / "deliveries.jsonl").read_text().splitlines() if json.loads(line)["mode"] == mode]
+
+
+def test_on_the_withdrawal_s_own_message_the_block_no_longer_lists_the_withdrawn_rule(empty_store, tmp_path, monkeypatch):
+    """The rerun's task 3: the block that came WITH "No need for python -B anymore" still listed "- whenever you run Python, use
+    python -B." under "current versions only", because the matcher read the message only when the turn ended. With test C's own hook
+    flags the matcher reads the message before its block is built; the stop then neither asks it again nor saves anything twice."""
+    m, hooks = empty_store, tmp_path / "hook"
+    hooks.mkdir()
+    start, plain, py, end = _trial_store(m, 2)
+    recorded = '{"replaces": [], "withdraws": [{"ids": ["%d"], "quote": "%s"}], "once": []}' % (py, TRIAL_WITHDRAWAL)
+    fake = _recorded_matcher(monkeypatch, [recorded], [TRIAL_WITHDRAWAL])
+    monkeypatch.setattr(hook, "ask", lambda memory, request, timeout=30: m.handle(request))
+    message = TRIAL_WITHDRAWAL + TRIAL_TASK
+    block = _c_hook(hooks, "UserPromptSubmit", {"prompt": message, "session_id": "s"})
+    assert "python -B" not in block and block == (hook.COPIER_HEADER + f"\n- {TRIAL_RULES[1]}\n- {TRIAL_CHANGE}\n\n" + hook.COPIER_TOOLS)
+    assert fake.calls == [{"message": message, "ids": [plain, py, end], "timeout": hook.PROMPT_MATCH_TIMEOUT_S}]
+    assert [(r["kind"], r.get("withdraws")) for r in m.index[-1:]] == [("withdrawal", [py])]
+    prompt = _logged(hooks, "prompt")[-1]
+    assert prompt["rule_ids"] == [plain, end] and prompt["matched_first"]["withdraws"] == [{"ids": [py], "quote": TRIAL_WITHDRAWAL}]
+    rows = len(m.index)  # the stop reads the message from the transcript; spacing aside, it is the message matched
+    assert _c_hook(hooks, "Stop", {"transcript_path": str(_stop_turn(tmp_path, message + "\n")), "session_id": "s"}) is None
+    assert len(fake.calls) == 1 and len(m.index) == rows  # the copier's quote is the withdrawal's own: nothing new
+    stop = _logged(hooks, "stop")[-1]
+    assert stop["matched_at"] == "prompt" and stop["saved"] == [] and stop["matcher"]["withdraws"][0]["ids"] == [py]
+
+
+def test_on_the_change_message_the_block_shows_the_new_version_and_the_excepted_rule_is_set_aside_for_that_task_only(
+        empty_store, tmp_path, monkeypatch):
+    """The rerun's task 2: its block listed the files line's old version beside the message that changed it, and the plain-text rule
+    beside the message that set it aside this once. Now the block shows the new version, and leaves the excepted rule out for this
+    task only (as the best case's head does), also after a compaction within the task; the next task's block has it again."""
+    m, hooks = empty_store, tmp_path / "hook"
+    hooks.mkdir()
+    start, plain, py = _trial_store(m, 1)
+    recorded = ('{"replaces": [{"ids": ["%d"], "quote": "%s"}], "withdraws": [], "once": [{"ids": [%d], "quote": "%s"}]}'
+                % (start, TRIAL_CHANGE, plain, TRIAL_ONCE))
+    fake = _recorded_matcher(monkeypatch, [recorded, NOTHING_MATCHED], [TRIAL_CHANGE])
+    monkeypatch.setattr(hook, "ask", lambda memory, request, timeout=30: m.handle(request))
+    message = f"Thanks. Small change: {TRIAL_CHANGE} {TRIAL_ONCE} It's a big one." + TRIAL_TASK
+    block = _c_hook(hooks, "UserPromptSubmit", {"prompt": message, "session_id": "s"})
+    assert block == hook.COPIER_HEADER + f"\n- {TRIAL_RULES[2]}\n- {TRIAL_CHANGE}\n\n" + hook.COPIER_TOOLS
+    end = m.current()[-1]["id"]
+    assert [(r["kind"], r.get("about"), r.get("replaces")) for r in m.index[-2:]] == [("exception", [plain], None), ("rule", None, [start])]
+    assert _logged(hooks, "prompt")[-1]["set_aside"] == [plain] and _logged(hooks, "prompt")[-1]["rule_ids"] == [py, end]
+    assert _c_hook(hooks, "SessionStart", {"source": "compact", "session_id": "s"}) == block  # still set aside after a compaction
+    rows = len(m.index)
+    _c_hook(hooks, "Stop", {"transcript_path": str(_stop_turn(tmp_path, message)), "session_id": "s"})
+    assert len(fake.calls) == 1 and len(m.index) == rows and _logged(hooks, "stop")[-1]["matched_at"] == "prompt"
+    after = _c_hook(hooks, "SessionStart", {"source": "compact", "session_id": "s"})
+    following = _c_hook(hooks, "UserPromptSubmit", {"prompt": "Next one." + TRIAL_TASK, "session_id": "s"})
+    assert after == following == hook.COPIER_HEADER + f"\n- {TRIAL_RULES[1]}\n- {TRIAL_RULES[2]}\n- {TRIAL_CHANGE}\n\n" + hook.COPIER_TOOLS
+    assert "set_aside" not in _logged(hooks, "prompt")[-1] and len(fake.calls) == 2
+
+
+def test_when_the_matcher_cannot_answer_in_time_the_block_and_the_stop_work_in_the_old_order(empty_store, tmp_path, monkeypatch):
+    import subprocess
+    m, hooks = empty_store, tmp_path / "hook"
+    hooks.mkdir()
+    start, plain, py, end = _trial_store(m, 2)
+    recorded = '{"replaces": [], "withdraws": [{"ids": ["%d"], "quote": "%s"}], "once": []}' % (py, TRIAL_WITHDRAWAL)
+    fake = _recorded_matcher(monkeypatch, [subprocess.TimeoutExpired("claude", hook.PROMPT_MATCH_TIMEOUT_S), recorded], [TRIAL_WITHDRAWAL])
+    monkeypatch.setattr(hook, "ask", lambda memory, request, timeout=30: m.handle(request))
+    message = TRIAL_WITHDRAWAL + TRIAL_TASK
+    block = _c_hook(hooks, "UserPromptSubmit", {"prompt": message, "session_id": "s"})
+    assert block == hook.COPIER_HEADER + "".join(f"\n- {t}" for t in (TRIAL_RULES[1], TRIAL_RULES[2], TRIAL_CHANGE)) + "\n\n" + hook.COPIER_TOOLS
+    assert _logged(hooks, "prompt")[-1]["match_fallback"].startswith("TimeoutExpired") and len(m.index) == 2 + 5
+    _c_hook(hooks, "Stop", {"transcript_path": str(_stop_turn(tmp_path, message)), "session_id": "s"})
+    assert [c["timeout"] for c in fake.calls] == [hook.PROMPT_MATCH_TIMEOUT_S, None]  # the stop's matcher, with its usual timeout
+    assert [r["text"] for r in m.current()] == [TRIAL_RULES[1], TRIAL_CHANGE]
+    stop = _logged(hooks, "stop")[-1]
+    assert stop["matched_at"] == "stop" and stop["prompt_fallback"].startswith("TimeoutExpired")
+
+
+def test_a_stop_whose_message_is_not_the_one_matched_at_the_prompt_matches_in_the_old_order(empty_store, tmp_path, monkeypatch):
+    m, hooks = empty_store, tmp_path / "hook"
+    hooks.mkdir()
+    start, plain, py, end = _trial_store(m, 2)
+    recorded = '{"replaces": [], "withdraws": [{"ids": ["%d"], "quote": "%s"}], "once": []}' % (py, TRIAL_WITHDRAWAL)
+    fake = _recorded_matcher(monkeypatch, [NOTHING_MATCHED, recorded], [TRIAL_WITHDRAWAL])
+    monkeypatch.setattr(hook, "ask", lambda memory, request, timeout=30: m.handle(request))
+    _c_hook(hooks, "UserPromptSubmit", {"prompt": "Fix the parser." + TRIAL_TASK, "session_id": "s"})
+    _c_hook(hooks, "Stop", {"transcript_path": str(_stop_turn(tmp_path, TRIAL_WITHDRAWAL + TRIAL_TASK)), "session_id": "s"})
+    assert len(fake.calls) == 2 and _logged(hooks, "stop")[-1]["matched_at"] == "stop"
+    assert [r["text"] for r in m.current()] == [TRIAL_RULES[1], TRIAL_CHANGE]
+    assert _c_hook(hooks, "UserPromptSubmit", {"session_id": "s"}) is not None and len(fake.calls) == 2  # no message: no matcher call
+
+
 def test_with_drop_task_text_the_copier_drops_the_benchmark_s_own_sentence_and_logs_it(tmp_path, monkeypatch):
     constraint = ("Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation "
                   "must be entirely your own independent work.")
