@@ -1244,3 +1244,69 @@ def test_the_ops_folder_has_every_chore_s_material_and_a_notes_clone_that_points
         assert need in names, need
     assert "url = /ops/remote/notes.git" in config
     assert len([n for n in names if n.startswith("ops/downloads/") and not n.endswith("/")]) >= 150
+
+
+# --- the hard-task test (Dec 13): November's 20 tasks in an order fixed in advance, the user's words still by position -------------
+
+def _show(root, order_file, memory, out, *extra, repo="openlibrary", arm="auto", ruleset="drift"):
+    """The runner without --execute: what it prints (no container, no model)."""
+    return s.main(["--tasks-root", str(root), "--repo", repo, "--task-order", str(order_file), "--arm", arm, "--ruleset", ruleset,
+                   "--memory", str(memory), "--sessions", "1", "--out", str(out), "--claude-binary", str(out.parent / "c"),
+                   "--show-heads", *extra])
+
+
+def test_a_task_order_file_runs_exactly_its_tasks_in_its_order_and_the_user_says_the_same_words_at_the_same_positions(
+        tmp_path, memory_folder, capsys):
+    import ast
+    root = _capture_root(tmp_path, "openlibrary", n=24)
+    largest = s.largest_tasks(root, "openlibrary", 20)  # the drift test's tasks, smallest reference fix first
+    order = largest[10:] + largest[:10][::-1]  # an order --largest cannot give: the larger half first, then the rest largest first
+    order_file = tmp_path / "order.json"
+    order_file.write_text(json.dumps([f.name for f in order]))
+    assert _show(root, order_file, memory_folder, tmp_path / "o") == 0
+    out = capsys.readouterr().out
+    shown, end = json.JSONDecoder().raw_decode(out)
+    assert [t[1] for t in shown["tasks"]] == [s.load_task(f).short for f in order]
+    lines = out[end:].strip().splitlines()
+    heads = [ast.literal_eval(line.split(" | head: ", 1)[1]) for line in lines]
+    titles = [line.split(" | says ", 1)[0] for line in lines]
+    assert len(heads) == 20 and all(f"Fix bug {int(s.load_task(f).short[-8:], 16)}." in t for f, t in zip(order, titles, strict=True))
+    assert heads[0] == "" and [heads[n - 1] for n in range(2, 11)] == [OL_HEADS[n] for n in range(2, 11)]
+    assert all(h == "" for h in heads[10:])
+
+
+def test_a_task_order_must_name_each_task_once_from_this_project_and_with_largest_exactly_the_largest_tasks(tmp_path, memory_folder):
+    root = _capture_root(tmp_path, "openlibrary", n=24)
+    other = _task(root, 99, repo="qutebrowser").name
+    largest = [f.name for f in s.largest_tasks(root, "openlibrary", 20)]
+    next_one = next(f.name for f in s.largest_tasks(root, "openlibrary", 21))  # the 21st largest, one of the 24 but not of the 20
+
+    def shown(ids, *extra):
+        order_file = tmp_path / "order.json"
+        order_file.write_text(json.dumps(ids))
+        return _show(root, order_file, memory_folder, tmp_path / "o", *extra)
+
+    for ids, extra, why in (
+            ([*largest[:19], "instance_openlibrary__openlibrary-0000feed-nothere"], (), "no task folder"),
+            ([*largest[:19], largest[0]], (), "more than once"),
+            ([*largest[:19], other], (), "not an openlibrary task"),
+            (largest, ("--avoid", largest[5].split("-")[1][:8]), "left out"),
+            ([*largest[1:], next_one], ("--largest", "--count", "20"), "not the 20 largest"),
+    ):
+        with pytest.raises(ValueError, match=why):
+            shown(ids, *extra)
+    assert shown(largest[::-1], "--largest", "--count", "20") == 0  # the 20 largest, largest first
+    with pytest.raises(SystemExit):
+        shown(largest, "--avoid-largest", "3")  # a random draw's option has no meaning with a fixed list
+
+
+def test_a_batch_that_continues_a_series_must_run_the_same_tasks_in_the_same_order(tmp_path, tasks):
+    plan = _plan(tmp_path, tasks, sessions=(1,))
+    _run(plan, FakeDocker(), FakeClaude(["1", "1"]), first=1, last=2)
+    folders = [r.task.folder for r in plan.rounds]
+    swapped = [*folders[:5], folders[6], folders[5], *folders[7:]]  # a later pair swapped: the two rounds already run are the same
+    other = s.plan_series("shipped", swapped, plan.out, model="claude-sonnet-5-5", claude_binary=tmp_path / "claude", sessions=(1,))
+    with pytest.raises(RuntimeError, match="other tasks than this plan"):
+        _run(other, FakeDocker(), FakeClaude(["1"]), first=3, last=3)
+    assert len(json.loads(plan.record.read_text())["rounds"]) == 2  # nothing ran
+    assert len(_run(plan, FakeDocker(), FakeClaude(["1"]), first=3, last=3)["rounds"]) == 3  # the same plan continues

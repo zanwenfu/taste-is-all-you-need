@@ -396,6 +396,26 @@ def largest_tasks(tasks_root: Path, repo: str, count: int, avoid: tuple[str, ...
     return sorted(folders, key=lambda p: (load_task(p).size, p.name))[-count:]
 
 
+def ordered_tasks(tasks_root: Path, repo: str, ids: list[str], avoid: tuple[str, ...] = (),
+                  same_as: list[Path] | None = None) -> list[Path]:
+    """The tasks named in ``ids`` (task folder names), in that order: the hard-task test (Dec 13) runs the drift test's tasks
+    easy-first or hard-first by the agent's effort, an order fixed in advance; what the user says stays on its position. Each task must
+    be a task folder of ``repo``, named once, and not left out by ``avoid``; with ``same_as``, the list must hold exactly those tasks."""
+    folders = [Path(tasks_root) / i for i in ids]
+    for i, folder in zip(ids, folders, strict=True):
+        if not (folder / "environment" / "Dockerfile").exists():
+            raise ValueError(f"no task folder {i} under {tasks_root}")
+        if not i.startswith(f"instance_{repo}__"):
+            raise ValueError(f"{i} is not an {repo} task")
+        if ids.count(i) > 1:
+            raise ValueError(f"{i} is named more than once")
+        if any(a in i for a in avoid):
+            raise ValueError(f"{i} is left out by --avoid")
+    if same_as is not None and sorted(folders) != sorted(Path(f) for f in same_as):
+        raise ValueError(f"the list is not the {len(same_as)} largest {repo} tasks")
+    return folders
+
+
 def _fair_plan(arm: str, tasks: list[SweTask], fair: FairSchedule, out: Path, model: str | None, claude_binary: Path,
                code: Path | None, token_file: Path | None, proxy: str | None, network: str | None, window: int | None, ruleset: str,
                memory: Path | None) -> SeriesPlan:
@@ -1491,6 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
                              "revise: the casual rules, then at task 7 the files line moves to the end")
     parser.add_argument("--largest", action="store_true", help="the --count tasks with the largest reference fixes, not a random draw")
     parser.add_argument("--avoid-largest", type=int, default=0, help="leave the N largest tasks out of a random draw (the fair test's trial)")
+    parser.add_argument("--task-order", type=Path, help="a JSON list of task folder names: exactly these tasks, in this order")
     parser.add_argument("--rule-spacing", type=int, default=2, help="gradual rules: one every this many tasks from task 2")
     parser.add_argument("--per-call-usd", type=float, default=3.0)
     parser.add_argument("--session-usd", type=float, default=5.0)
@@ -1499,6 +1520,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--execute", action="store_true", help="run Claude Code for real: paid, only after the user's OK")
     parser.add_argument("--show-heads", action="store_true", help="without --execute: print what the user says before every task")
     args = parser.parse_args(argv)
+    if args.task_order and args.avoid_largest:
+        parser.error("--task-order names its tasks; --avoid-largest belongs to a random draw")
     avoid = tuple(a for a in args.avoid.split(",") if a)
     if args.avoid_largest:
         avoid += tuple(f.name for f in largest_tasks(args.tasks_root, args.repo, args.avoid_largest, avoid))
@@ -1506,9 +1529,12 @@ def main(argv: list[str] | None = None) -> int:
     if fair is not None and args.largest:  # the first session on the hardest tasks, the new session on the next ones
         top = largest_tasks(args.tasks_root, args.repo, fair.tasks, avoid)
         folders = top + [f for f in largest_tasks(args.tasks_root, args.repo, fair.tasks + fair.extra, avoid) if f not in top]
-    else:
+    elif args.largest or not args.task_order:
         folders = (largest_tasks(args.tasks_root, args.repo, args.count, avoid) if args.largest
                    else pick_tasks(args.tasks_root, args.repo, args.count, args.seed, avoid))
+    if args.task_order:  # these tasks in this order; with --largest, they must be exactly the tasks --largest picks
+        folders = ordered_tasks(args.tasks_root, args.repo, json.loads(args.task_order.read_text()), avoid,
+                                same_as=folders if args.largest else None)
     plan = plan_series(args.arm, folders, args.out, model=args.model, claude_binary=args.claude_binary,
                        sessions=tuple(int(x) for x in args.sessions.split(",") if x), code=args.code, token_file=args.token_file,
                        proxy=args.proxy, network=args.network, window=args.window, ruleset=args.ruleset, spacing=args.rule_spacing,
