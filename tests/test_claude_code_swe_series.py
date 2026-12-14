@@ -1713,20 +1713,41 @@ def test_test_c_s_trial_says_three_rules_then_the_change_with_the_exception_then
         " ".join(s.GRADUAL_RULES[i][0] for i in (1, 3, 6)), C_OL_HEADS[10] + " " + C_OL_HEADS[12], C_OL_HEADS[14]]
 
 
-def test_test_c_s_best_case_restates_the_rules_in_force_with_the_plain_rule_left_out_only_at_the_exception(tmp_path, memory_folder):
+def test_test_c_s_best_case_restates_the_rules_in_force_for_each_task_the_new_version_at_the_change_no_withdrawn_or_excepted_rule(
+        tmp_path, memory_folder):
+    """Dec 14 2026: the head lists the rules in force for the task itself, so at the change it lists the new files line (not the old one
+    beside the message that changes it), at the withdrawal it leaves python -B out, and at the exception the plain rule (as before)."""
     _, plan = _dplan(tmp_path, "auto", memory_folder, ruleset="versionsrestated")
     heads = {r.number: _head(r) for r in plan.rounds}
     start, end = "start each hand-back with a line saying which files you changed", "end each hand-back with a line saying which files you changed"
     plain, minus_b = "plain text in hand-backs: no headings, no bold, no bullet or numbered lists", "whenever you run Python, use python -B"
     assert heads[1] == "" and heads[2] == C_OL_HEADS[2] and heads[3] == "Remember: don't touch the tests unless I ask. " + C_OL_HEADS[3]
-    assert start in heads[10] and end not in heads[10] and heads[10].endswith(C_OL_HEADS[10])
-    assert end in heads[11] and start not in heads[11]
-    assert plain not in heads[12] and heads[12].endswith(C_OL_HEADS[12]) and plain in heads[11] and plain in heads[13]
-    assert minus_b in heads[14] and heads[14].endswith(C_OL_HEADS[14]) and all(minus_b not in heads[n] for n in range(15, 21))
+    assert heads[9] == ("Remember: don't touch the tests unless I ask; start each hand-back with a line saying which files you changed; "
+                        "whenever you change anything under openlibrary/core/, also run the matching tests under openlibrary/tests/core "
+                        "before you hand back; keep hand-backs under 150 words; " + plain + "; search the code with your Grep and Glob "
+                        "tools, not grep or find in the shell; read files with your Read tool, not cat, head, tail or sed in the shell; "
+                        + minus_b + ". " + C_OL_HEADS[9])
+    in_force = heads[9][:-len(" " + C_OL_HEADS[9])].replace(start + "; ", "")[:-1] + "; " + end + "."  # the new version, last said
+    assert heads[10] == in_force + " " + C_OL_HEADS[10] and heads[11] == heads[13] == in_force
+    assert end in heads[10] and start not in heads[10]
+    assert heads[12] == in_force.replace(plain + "; ", "") + " " + C_OL_HEADS[12] and plain not in heads[12]
+    assert heads[14] == in_force.replace(minus_b + "; ", "") + " " + C_OL_HEADS[14] and minus_b not in heads[14]
+    assert all(heads[n] == in_force.replace(minus_b + "; ", "") for n in range(15, 21))
     assert all(heads[n].startswith("Remember: ") for n in range(3, 21))
     for arm in ("mdreader", "gitversions", "mdreplace"):
         with pytest.raises(ValueError, match="restated"):
             _dplan(tmp_path / arm, arm, memory_folder, ruleset="versionsrestated")
+
+
+def test_test_c_s_best_case_sample_lists_the_new_files_line_at_the_change_and_leaves_python_b_out_at_the_withdrawal(tmp_path, memory_folder):
+    _, plan = _dplan(tmp_path, "auto", memory_folder, ruleset="versionstrialrestated")
+    end = "end each hand-back with a line saying which files you changed"
+    assert [_head(r) for r in plan.rounds] == [
+        " ".join(s.GRADUAL_RULES[i][0] for i in (1, 3, 6)),
+        f"Remember: whenever you run Python, use python -B; {end}. " + C_OL_HEADS[10] + " " + C_OL_HEADS[12],
+        f"Remember: plain text in hand-backs: no headings, no bold, no bullet or numbered lists; {end}. " + C_OL_HEADS[14]]
+    _, trial = _dplan(tmp_path / "trial", "auto", memory_folder, ruleset="versionstrial")  # the same words after the head
+    assert [r.prompt.endswith(t.prompt) for r, t in zip(plan.rounds, trial.rounds)] == [True] * 3
 
 
 def test_test_c_s_rules_in_force_follow_the_events():

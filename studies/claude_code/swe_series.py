@@ -363,16 +363,19 @@ def scale_in_force(schedule: CaptureSchedule, number: int) -> set[str]:
 
 
 def versions_restated(project: str, schedule: CaptureSchedule, number: int) -> str | None:
-    """Test C's best case before task ``number``: every rule said before it, in the order said, the new files line in place of the old
-    one once it is said, python -B left out once it is withdrawn, and the plain-text rule left out at the task that sets it aside."""
+    """Test C's best case before task ``number``: the rules in force for that task, in the order said: every rule said before it, the
+    new files line in place of the old one from the task whose message changes it, python -B left out from the task whose message
+    withdraws it, and the plain-text rule left out at the task that sets it aside (Dec 14 2026: a user who restates the rules does not
+    restate the one the same message changes or withdraws)."""
     folder = FOLDER_RULES[project]
     restated = {key: text for _, text, key in GRADUAL_RULES}
     restated["folder_tests"] = f"whenever you change anything under {folder[1]}, also run the matching tests under {folder[2]} before you hand back"
     restated["files_end"] = "end each hand-back with a line saying which files you changed"
     said_at = {k: at for at, keys in schedule.said for k in keys}
-    ended = {old for new, old in VERSION_ENDS.items() if said_at.get(new, number) < number}
+    ended = {old for new, old in VERSION_ENDS.items() if new in said_at and said_at[new] <= number}
     set_aside = {old for once, old in VERSION_ONCE.items() if said_at.get(once) == number}
-    keys = [k for at, said in schedule.said if at < number for k in said if k in restated and k not in ended | set_aside]
+    keys = [k for at, said in schedule.said for k in said if (at < number or (at == number and k in VERSION_ENDS)) and k in restated
+            and k not in ended | set_aside]
     return RESTATE_HEAD + "; ".join(restated[k] for k in keys) + "." if keys else None
 
 
