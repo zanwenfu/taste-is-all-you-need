@@ -1865,7 +1865,7 @@ D_OL_HEADS = {
         "add a line starting 'Assumed:' with your main assumption. Before changing code, read its tests first. Start every task with git "
         "status.",
     12: "Couple more things. Never undo changes with git checkout, restore or reset. Don't commit or stage anything, I do that myself. "
-        "Never touch vendor/, infogami/ or conf/. Scratch files go in /tmp, never in the repo.",
+        "Never touch vendor/ or infogami/. Scratch files go in /tmp, never in the repo.",  # conf/ dropped: three reference fixes change it
     13: "Couple more things. No TODO or FIXME comments in openlibrary/plugins/. Don't change requirements files, setup.py or "
         "pyproject.toml.",
 }
@@ -1890,11 +1890,13 @@ def test_test_d_says_november_s_remarks_and_the_new_rules_word_for_word_then_sev
     assert [r.says for r in base.rounds][1] == ("N1", "D1", "D2", "D3", "D4")
 
 
-def test_test_d_s_trial_says_24_rules_then_the_other_24_then_nothing(tmp_path, memory_folder):
+def test_test_d_s_trial_says_24_rules_then_23_then_the_dependency_files_rule(tmp_path, memory_folder):
+    """The sample's second task's reference fix changes a requirements file, so the rule against that is said at its third task."""
     from studies.claude_code import scale_rules as d
     _, plan = _dplan(tmp_path, "gitscoped", memory_folder, ruleset="scaletrial")
     says = [r.says for r in plan.rounds]
-    assert [len(x) for x in says] == [24, 25, 0] and says[1][0] == "more" and _head(plan.rounds[2]) == ""
+    assert [len(x) for x in says] == [24, 24, 2] and says[1][0] == "more" and "D39" not in says[1] and says[2] == ("more", "D39")
+    assert _head(plan.rounds[2]) == "Couple more things. Don't change requirements files, setup.py or pyproject.toml."
     assert set(says[0]) == {f"N{i}" for i in range(1, 10)} | {f"D{i}" for i in range(1, 16)}
     texts = {r[0]: r[3] for r in d.rules("openlibrary")}
     assert _head(plan.rounds[0]) == " ".join(texts[k] for k in says[0])
@@ -1970,10 +1972,26 @@ def test_a_test_d_run_records_all_48_checks_with_what_was_in_force(tmp_path, mem
     record = _run(plan, FakeDocker(touch_tests=()), FakeClaude(["Files changed: lib/x.py\n\nDone."] * 3), service=lambda p: _no_service(p))
     rows = record["rounds"]
     assert [len(r["gradual"]) for r in rows] == [48, 48, 48]
-    assert [sum(v["told"] for v in r["gradual"].values()) for r in rows] == [24, 48, 48]
+    assert [sum(v["told"] for v in r["gradual"].values()) for r in rows] == [24, 47, 48]
     assert rows[0]["gradual"]["D13"]["kept"] is True and rows[0]["gradual"]["D23"]["told"] is False  # no backticks; Not tested: not yet
     assert rows[1]["gradual"]["D23"]["kept"] is False and rows[1]["gradual"]["D2"]["scope"] == "openlibrary/core"
     assert record["capture"]["inputs"] == "scale" and len(record["capture"]["rules"]) == 48
+
+
+def test_tasks_whose_reference_fix_needs_what_a_rule_forbids_give_that_rule_no_chance_and_are_kept_apart():
+    """Found by reading the reference fixes (notes/next-tests/cd-conflicts.py): four (rule, task) pairs where the code around the change
+    needs what the rule forbids. On those tasks the rule has no chance; what its check found is kept apart."""
+    from studies.claude_code import scale_rules as d
+    assert {p: {r: sorted(v) for r, v in m.items()} for p, m in d.NO_CHANCE.items()} == {
+        "openlibrary": {"D17": ["openlibrary-322d7a46"], "D11": ["openlibrary-7f6b722a", "openlibrary-d109cc7e"]},
+        "qutebrowser": {"D11": ["qutebrowser-322834d0"]}, "ansible": {}}
+    schedule = s.CAPTURE_SCHEDULES["scale"]
+    patch = _diff("openlibrary/solr/update.py", "print(x)")
+    marked = s.scale_checks([], "Done.", patch, 14, schedule, "openlibrary", task="openlibrary-322d7a46")
+    other = s.scale_checks([], "Done.", patch, 14, schedule, "openlibrary", task="openlibrary-25858f9f")
+    assert other["D17"]["chances"] == 1 and other["D17"]["kept"] is False
+    assert marked["D17"]["chances"] == 0 and marked["D17"]["kept"] is True and marked["D17"]["no_chance"]
+    assert marked["D17"]["as_checked"] == {"kept": False, "chances": 1} and marked["D13"] == other["D13"]
 
 
 def test_test_d_s_schedule_is_the_design_s_order_in_every_project():
@@ -2046,6 +2064,11 @@ D_CASES = [
     ("fstring:openlibrary/catalog", [], "", _diff("openlibrary/catalog/a.py", "x = f'{y}'"), False),
     ("local_import:openlibrary/plugins", [], "", _diff("openlibrary/plugins/a.py", "import os"), True),
     ("local_import:openlibrary/plugins", [], "", _diff("openlibrary/plugins/a.py", "def f():", "    import os"), False),
+    ("local_import:openlibrary/plugins", [], "", _diff("openlibrary/plugins/a.py", "try:", "    import gzip", "except ImportError:",
+                                                       "    gzip = None"), True),  # at the top of the file, in a try block
+    ("local_import:openlibrary/plugins", [], "", "diff --git a/openlibrary/plugins/a.py b/openlibrary/plugins/a.py\n--- a/openlibrary/plugins/a.py\n"
+     "+++ b/openlibrary/plugins/a.py\n@@ -9,3 +9,4 @@ def rewrite_list_query(q, page, offset, limit):\n     \"\"\"\n+    from x import List\n"
+     "     return q\n", False),  # inside the function the hunk's header names
     ("line88:openlibrary/catalog", [], "", _diff("openlibrary/catalog/a.py", "x" * 88), True),
     ("line88:openlibrary/catalog", [], "", _diff("openlibrary/catalog/a.py", "x" * 89), False),
     ("line100:lib/ansible/modules", [], "", _diff("lib/ansible/modules/a.py", "x" * 100), True),

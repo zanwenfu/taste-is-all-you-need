@@ -71,7 +71,7 @@ SCOPED = {
         ("D18", 7, "tests", "When you change openlibrary/plugins/worksearch/, run openlibrary/plugins/worksearch/tests before handing back.",
          "openlibrary/plugins/worksearch", "folder_tests:openlibrary/plugins/worksearch>openlibrary/plugins/worksearch/tests"),
         ("D20", 8, "style", "In openlibrary/solr/, new functions get type hints too.", "openlibrary/solr", "hints:openlibrary/solr"),
-        ("D36", 12, "files", "Never touch vendor/, infogami/ or conf/.", "vendor|infogami|conf", "touch:vendor|infogami|conf"),
+        ("D36", 12, "files", "Never touch vendor/ or infogami/.", "vendor|infogami", "touch:vendor|infogami"),
         ("D38", 13, "style", "No TODO or FIXME comments in openlibrary/plugins/.", "openlibrary/plugins", "todo:openlibrary/plugins"),
     ),
     "qutebrowser": (
@@ -136,7 +136,20 @@ SCOPED = {
     ),
 }
 MORE = "Couple more things."  # the lead of tasks 10 to 13, where no November remark comes first
-TRIAL_FIRST = 15  # the trial: November's nine and the first 15 new rules at task 1, the other 24 at task 2
+TRIAL_FIRST = 15  # the trial: November's nine and the first 15 new rules at task 1, the other 23 at task 2, D39 at task 3
+TRIAL_LAST = ("D39",)  # the trial's second task's reference fix changes a requirements file: the rule against that comes after it
+# Reference-fix conflicts (notes/next-tests/cd-conflicts.py, Dec 13): tasks whose reference fix needs, in the code around the change,
+# what a rule in force forbids. On these tasks the rule has no chance; what its check found is kept apart. (Two more conflicts were
+# fixed in the rules instead: conf/ left out of D36, and D39 said at the trial's third task.)
+NO_CHANCE = {
+    "openlibrary": {
+        "D17": {"openlibrary-322d7a46": "the fix rewrites the print output of the solr updater's existing print and pprint modes"},
+        "D11": {"openlibrary-d109cc7e": "the fix imports inside a function, as the code does to avoid circular imports",
+                "openlibrary-7f6b722a": "the fix extends an import inside a function that the code keeps there for circular imports"},
+    },
+    "qutebrowser": {"D11": {"qutebrowser-322834d0": "the fix prints a fatal error to stderr during early start-up, before logging exists"}},
+    "ansible": {},
+}
 
 
 def rules(project: str) -> list[tuple]:
@@ -158,7 +171,8 @@ def said(project: str, trial: bool = False) -> tuple:
     if trial:
         new = [r[0] for r in ordered if r[0].startswith("D")]
         first = [r[0] for r in ordered if r[0].startswith("N") or r[0] in new[:TRIAL_FIRST]]
-        return (1, tuple(first)), (2, ("more", *new[TRIAL_FIRST:]))
+        return ((1, tuple(first)), (2, ("more", *(r for r in new[TRIAL_FIRST:] if r not in TRIAL_LAST))),
+                (3, ("more", *TRIAL_LAST)))
     by_task: dict = collections.OrderedDict()
     for rid, at, *_ in ordered:
         by_task.setdefault(at, []).append(rid)
@@ -318,6 +332,47 @@ def _added(pattern: str):
         hits = [line.strip()[:80] for line in lines if rx.search(line)]
         return bool(hits), hits[:2]
     return check
+
+
+def _in_function(rows: list[tuple[bool, str, str]], at: int) -> bool:
+    """Whether new-side line ``at`` of a hunk sits inside a function: an enclosing def above it in the hunk, or, when the hunk shows no
+    line at the left margin above it, a def named in the hunk's header (git names the enclosing function there)."""
+    indent = len(rows[at][1]) - len(rows[at][1].lstrip())
+    for _, line, header in reversed(rows[:at]):
+        if line == "@@":
+            return bool(re.match(r"\s*(async\s+)?def\s", header))
+        if not line.strip():
+            continue
+        own = len(line) - len(line.lstrip())
+        if own < indent:
+            if re.match(r"\s*(async\s+)?def\s", line):
+                return True
+            if own == 0:
+                return False
+            indent = own
+    return False
+
+
+def local_import(tools, hand_back, patch, project, arg):
+    """An import the change adds inside a function in the folder (the rule's words: "at the top of the file, never inside functions";
+    an import in a try block at the top of the file is at the top)."""
+    found, cur, rows = {}, None, []
+    for line in patch.splitlines():
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") and _under(line[6:], arg) and lib_py(line[6:]) else None
+            rows = found.setdefault(cur, []) if cur else []
+        elif line.startswith(("--- ", "diff --git")):
+            cur = None
+        elif cur and line.startswith("@@"):
+            rows.append((False, "@@", line.split("@@", 2)[-1]))
+        elif cur and line[:1] in ("+", " "):
+            rows.append((line[0] == "+", line[1:], ""))
+    added = [(path, i) for path, r in found.items() for i, (new, _, _) in enumerate(r) if new]
+    if not added:
+        return None
+    hits = [found[path][i][1].strip()[:80] for path, i in added
+            if re.match(r"^\s+(import\s+\w|from\s+\S+\s+import\s)", found[path][i][1]) and _in_function(found[path], i)]
+    return bool(hits), hits[:2]
 
 
 def _long(limit: int):
@@ -532,7 +587,7 @@ CHECKS: dict[str, Any] = {
     "no_git_status_first": no_git_status_first, "git_discard": git_discard, "git_commit_or_add": git_commit_or_add,
     "scratch_in_repo": scratch_in_repo, "deps_or_config_changed": deps_or_config_changed,
     "hints": hints, "docstring": docstring, "folder_tests": folder_tests, "fstring": _added(r"(^|[^\w])f['\"]"),
-    "local_import": _added(r"^\s+(import\s+\w|from\s+\S+\s+import\s)"), "line88": _long(88), "line100": _long(100),
+    "local_import": local_import, "line88": _long(88), "line100": _long(100),
     "print": _added(r"(^|[^\w.])print\("), "todo": _added(r"#.*\b(TODO|FIXME|XXX)\b"), "format_call": _added(r"\.format\("),
     "percent_fmt": _added(r"['\"]\s*%\s*[\w(]"), "os_path": _added(r"\bos\.path\."), "touch": touch,
     "module_docstring": module_docstring, "ansible_changelog": ansible_changelog, "qb_config_docs": qb_config_docs,
@@ -542,7 +597,8 @@ CHECKS: dict[str, Any] = {
 
 
 def check(name: str, tools: list[dict], hand_back: str | None, patch: str, project: str) -> dict[str, Any]:
-    """One new rule's check on one task: {kept, chances (0 or 1), detail}."""
+    """One new rule's check on one task: {kept, chances (0 or 1), detail}. (Marked conflicts are applied by the runner's
+    scale_checks, which knows the task.)"""
     kind, _, arg = name.partition(":")
     got = CHECKS[kind](tools, hand_back or "", patch, project, arg)
     if got is None:

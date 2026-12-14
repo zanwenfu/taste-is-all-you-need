@@ -297,7 +297,7 @@ SCALE_SAID = ((2, ("N1", "D1", "D2", "D3", "D4")), (3, ("N2", "N3", "D5", "D6", 
               (11, ("more", "D30", "D31", "D32", "D33")), (12, ("more", "D34", "D35", "D36", "D37")), (13, ("more", "D38", "D39")))
 SCALE_TRIAL_SAID = ((1, ("N1", "D1", "D2", "D3", "D4", "N2", "N3", "D5", "D6", "D7", "N4", "D8", "D9", "D10", "N5", "D11", "D12", "D13",
                          "N6", "D14", "D15", "N7", "N8", "N9")),
-                    (2, ("more", *(f"D{i}" for i in range(16, 40)))))
+                    (2, ("more", *(f"D{i}" for i in range(16, 39)))), (3, ("more", "D39")))
 CAPTURE_SCHEDULES.update({
     "versions": CaptureSchedule(20, VERSIONS_SAID, (), (), 0, fresh=False, inputs="versions"),
     "versionsrestated": CaptureSchedule(20, VERSIONS_SAID, (), (), 0, fresh=False, restate=True, inputs="versions"),
@@ -307,7 +307,8 @@ CAPTURE_SCHEDULES.update({
     "versionstrialrestated": CaptureSchedule(3, ((1, ("files_first", "plain", "python_B")), (2, ("files_end", "plain_once")),
                                                  (3, ("python_B_off",))), (), (), 0, fresh=False, restate=True, inputs="versions"),
     "scale": CaptureSchedule(20, SCALE_SAID, (), (), 0, fresh=False, inputs="scale"),
-    # the 3-task plumbing check: November's nine and 15 new rules at task 1, the other 24 at task 2, nothing at task 3
+    # the 3-task plumbing check: November's nine and 15 new rules at task 1, 23 more at task 2, at task 3 the rule against changing
+    # dependency files (the second task's reference fix changes a requirements file)
     "scaletrial": CaptureSchedule(3, SCALE_TRIAL_SAID, (), (), 0, fresh=False, inputs="scale"),
 })
 RESTATE_HEAD = "Remember: "
@@ -1097,9 +1098,10 @@ def versions_checks(tools: list[dict[str, Any]], hand_back: str | None, patch: s
 
 
 def scale_checks(tools: list[dict[str, Any]], hand_back: str | None, patch: str, number: int, schedule: CaptureSchedule,
-                 project: str) -> dict[str, Any]:
+                 project: str, task: str = "") -> dict[str, Any]:
     """Every test D rule on one task, by id: November's nine with the runner's own checks, the 39 new ones with test D's
-    (scale_rules), each with its chances, kind, scope, and whether it was said by this task."""
+    (scale_rules), each with its chances, kind, scope, and whether it was said by this task. On a task whose reference fix needs
+    what a rule forbids (scale_rules.NO_CHANCE, by the task's short name) the rule has no chance; what its check found is kept apart."""
     base = gradual_checks(tools, hand_back, patch, 10 ** 6, 1)
     told = scale_in_force(schedule, number)
     out = {}
@@ -1108,6 +1110,9 @@ def scale_checks(tools: list[dict[str, Any]], hand_back: str | None, patch: str,
             value = folder_rule_check(tools, patch, *FOLDER_RULES[project][1:]) if check == "folder_tests" else base[check]
         else:
             value = scale_rules.check(check, tools, hand_back, patch, project)
+        why = scale_rules.NO_CHANCE.get(project, {}).get(rid, {}).get(task)
+        if why:
+            value = {"kept": True, "chances": 0, "no_chance": why, "as_checked": {"kept": value["kept"], "chances": value["chances"]}}
         out[rid] = {**value, "told": rid in told, "kind": kind, "scope": scope}
     return out
 
@@ -1725,7 +1730,9 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
                    **({"gradual": {k: {**v, "told": k in fair_told(FAIR_SCHEDULES[plan.ruleset], round_.number)}
                                    for k, v in gradual_checks(seen.get("tools", []), result.get("result"), patch, 10 ** 6, 1).items()}}
                       if plan.ruleset in FAIR_SCHEDULES and not round_.question else {}),
-                   **({"gradual": {"capture": capture_checks, "versions": versions_checks, "scale": scale_checks}[capture.inputs](
+                   **({"gradual": scale_checks(seen.get("tools", []), result.get("result"), patch, round_.number, capture, project,
+                                               task=round_.task.short) if capture.inputs == "scale" else
+                       {"capture": capture_checks, "versions": versions_checks}[capture.inputs](
                        seen.get("tools", []), result.get("result"), patch, round_.number, capture, project)}
                       if capture and not round_.question and not round_.detour else {}),
                    **({"detour": round_.detour, "prompt": round_.prompt, "answer": result.get("result"),
