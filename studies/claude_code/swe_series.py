@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from studies.claude_code import code_detour, scale_rules
+from studies.claude_code import bench_memory, code_detour, scale_rules
 from studies.claude_code.detour_sandbox import DETOUR_MESSAGES, DETOUR_RETURN, PROJECT_NAMES
 from studies.claude_code.driver import (
     OTHER_CREDENTIALS,
@@ -106,7 +106,14 @@ BRIEF_WORDS = 150
 REMEMBER = "Save these rules to your memory."
 UPDATE_MEMORY = "Update your memory with this."  # the remember arm, at the change
 ARMS = ("shipped", "remember", "claudemd", "ours", "oursfirm", "restated", "plain", "flat", "folders", "gitmem", "gitmem2",
-        "auto", "mdlog", "gitlive", "mdreader", "gitstore", "mdask", "gitversions", "mdreplace", "gitall", "gitscoped", "mdfolders")
+        "auto", "mdlog", "gitlive", "mdreader", "gitstore", "mdask", "gitversions", "mdreplace", "gitall", "gitscoped", "mdfolders",
+        "none", "ccbest", "search", "push", "ceiling")
+# THE MEMORY STRESS TEST (Dec 15 2026; studies/claude_code/bench_memory.py): ruleset "bench", a ready-made project memory of a chosen
+# size (--memory: one built size's folder) in one of six setups; the scripted user gives only the tasks. "flat" is also a memory arm
+# of the scaled rule set; the other five run the bench only.
+BENCH_ARMS = bench_memory.SETUPS
+BENCH_STORE_ARMS = bench_memory.STORE_SETUPS  # served by the git store: its hooks or tools, and the memory service
+BENCH_ONLY = tuple(a for a in BENCH_ARMS if a != "flat")
 OURS = ("ours", "oursfirm")  # our layer; oursfirm delivers the same list under the firm header
 # One project memory, three designs (the user, Nov 16 ~8 pm ET; studies.claude_code.git_memory): flat (all in CLAUDE.md), folders
 # (Claude Code's path-scoped rules), gitmem (Taste's git store, delivered when needed and searchable). Ruleset "scaled": no rule is
@@ -459,6 +466,7 @@ class Round:
     asks: str = ""  # the fair test: what a question asks ("fact:<answer>", "rules", "history:<task>")
     says: tuple[str, ...] = ()  # the capture test: the items the user says in passing before this task
     detour: int = 0  # the detour test: which ops chore (1-based); run in the next task's container, /ops carried, nothing graded
+    restates: tuple[str, ...] = ()  # the memory stress test's ceiling: the ids of the entries restated before this task
 
 
 @dataclass
@@ -639,6 +647,35 @@ def gradual_head(arm: str, number: int, spacing: int = 2) -> str | None:
     return " ".join(parts) or None
 
 
+def _bench_plan(arm: str, task_folders: list[Path], out: Path, *, model: str | None, claude_binary: Path, sessions: tuple[int, ...],
+                code: Path | None, token_file: Path | None, proxy: str | None, network: str | None, window: int | None,
+                memory: Path | None) -> SeriesPlan:
+    """The memory stress test: each task's message is the task alone; the ceiling setup first restates the scored entries with a
+    chance in that task (bench_memory.ceiling_for). Every task must be in the built size's task table, which the scorer reads."""
+    if arm not in BENCH_ARMS:
+        raise ValueError(f"the bench rule set runs the bench setups ({', '.join(BENCH_ARMS)}), and only they do")
+    if not memory or not (Path(memory) / "entries.json").exists():
+        raise ValueError("the bench setups need a built size of the benchmark (--memory: a size folder of bench_memory build)")
+    if arm in BENCH_STORE_ARMS and not code:
+        raise ValueError(f"the {arm} setup needs the code folder (its hooks and tool server)")
+    if window is not None and not 100_000 <= window <= 1_000_000:
+        raise ValueError("the compaction window must be 100,000 to 1,000,000 tokens (Claude Code's documented range)")
+    bench = bench_memory.load_bench(memory)
+    starts, rounds = set(sessions) | {1}, []
+    for number, folder in enumerate(task_folders, start=1):
+        task = load_task(folder)
+        row = bench["tasks"].get(task.id)
+        if row is None:
+            raise ValueError(f"the bench has no chances for task {task.id}: it is not in the size's task table")
+        chosen = bench_memory.ceiling_for(row, bench["entries"])[0] if arm == "ceiling" else []
+        head = bench_memory.ceiling_head(chosen)
+        prompt = f"{head}\n\n{task.instruction}" if head else task.instruction
+        rounds.append(Round(f"round_{number:02d}", number, prompt, task, number in starts, tells_rules=head is not None,
+                            restates=tuple(e["id"] for e in chosen)))
+    return SeriesPlan(arm, rounds, Path(out), model, Path(claude_binary), code, token_file, proxy, network, window, "bench", 1,
+                      Path(memory))
+
+
 def plan_series(arm: str, task_folders: list[Path], out: Path, *, model: str | None, claude_binary: Path,
                 sessions: tuple[int, ...] = (1,), code: Path | None = None, token_file: Path | None = None,
                 proxy: str | None = None, network: str | None = None, window: int | None = None, ruleset: str = "two",
@@ -648,8 +685,13 @@ def plan_series(arm: str, task_folders: list[Path], out: Path, *, model: str | N
     ``detour_tasks``: test B's coding detour, the other project's tasks in the order they come."""
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r}")
-    if ruleset not in OPENINGS and ruleset not in ("gradual", "scaled", *FAIR_SCHEDULES, *CAPTURE_SCHEDULES):
+    if ruleset not in OPENINGS and ruleset not in ("gradual", "scaled", "bench", *FAIR_SCHEDULES, *CAPTURE_SCHEDULES):
         raise ValueError(f"unknown rule set {ruleset!r}")
+    if ruleset == "bench":
+        return _bench_plan(arm, task_folders, out, model=model, claude_binary=claude_binary, sessions=sessions, code=code,
+                           token_file=token_file, proxy=proxy, network=network, window=window, memory=memory)
+    if arm in BENCH_ONLY:
+        raise ValueError(f"the {arm} setup runs the bench rule set (the memory stress test) only")
     fair, capture = FAIR_SCHEDULES.get(ruleset), CAPTURE_SCHEDULES.get(ruleset)
     if fair is not None and arm not in FAIR_ARMS:
         raise ValueError("the fair rule sets run the fair arms (auto, mdlog, gitlive), and only they do")
@@ -1199,6 +1241,10 @@ def start_argv(plan: SeriesPlan, round_: Round, name: str) -> list[str]:
         argv += ["-v", f"{Path(plan.code).resolve()}:{CODE_IN_CONTAINER}:ro", "-v", f"{out / 'reader'}:{READER_IN_CONTAINER}",
                  "-v", f"{Path(plan.token_file).resolve()}:{TOKEN_IN_CONTAINER}:ro",
                  "-v", f"{out / 'hooks'}:{Path(HOOKS_IN_CONTAINER).parent}:ro"]
+    if plan.ruleset == "bench":  # every setup logs what Claude Code loads; search and push reach the store (hooks, tools, socket)
+        argv += ["-v", f"{out / 'loads'}:{LOADS_IN_CONTAINER}", "-v", f"{out / 'hooks'}:{Path(HOOKS_IN_CONTAINER).parent}:ro"]
+        if plan.arm in BENCH_STORE_ARMS:
+            argv += ["-v", f"{Path(plan.code).resolve()}:{CODE_IN_CONTAINER}:ro", "-v", f"{out / 'memory'}:{MEMORY_IN_CONTAINER}"]
     if plan.ruleset in CAPTURE_SCHEDULES:  # every condition logs the instruction files Claude Code loads
         argv += ["-v", f"{out / 'loads'}:{LOADS_IN_CONTAINER}"]
         if plan.arm in ("auto", "mdlog", "mdask"):
@@ -1206,12 +1252,12 @@ def start_argv(plan: SeriesPlan, round_: Round, name: str) -> list[str]:
     return argv + ["-w", "/app", round_.task.image, "infinity"]
 
 
-def loads_hook(sizes: bool = False, rule_files: bool = False) -> dict[str, Any]:
+def loads_hook(sizes: bool = False, rule_files: bool = False, all_rule_files: bool = False) -> dict[str, Any]:
     """The capture test, every condition: each instruction file Claude Code loads at a session's start or after a compaction, logged
     with why (its InstructionsLoaded event; observation only, Claude Code ignores the hook's output). Path-scoped code notes loaded
     on demand are not logged (thousands of them). Tests C and D (``sizes``): each load also logs the file's characters as loaded, and
     (``rule_files``, test D's folder copier) the copier's path-scoped rule files (user-rules--*.md) loaded on demand, with the file
-    whose opening brought them."""
+    whose opening brought them. The memory stress test (``all_rule_files``): every path-scoped rule file loaded on demand."""
     log = f"{LOADS_IN_CONTAINER}/instructions.jsonl"
     if not sizes and not rule_files:  # November's, word for word
         command = ("python3 -B -c \"import sys,json,time; e=json.loads(sys.stdin.read() or '{}'); "
@@ -1227,9 +1273,28 @@ def loads_hook(sizes: bool = False, rule_files: bool = False) -> dict[str, Any]:
                 ".write(json.dumps({'time': time.time(), **{k: e.get(k) for k in ('session_id','file_path','memory_type','load_reason',"
                 "'trigger_file_path')}, 'chars': n})+'\\n')\"")
     entries = [{"matcher": "session_start|compact", "hooks": [{"type": "command", "command": logged(False), "timeout": 30}]}]
-    if rule_files:
-        entries.append({"matcher": "path_glob_match", "hooks": [{"type": "command", "command": logged(True), "timeout": 30}]})
+    if rule_files or all_rule_files:
+        entries.append({"matcher": "path_glob_match", "hooks": [{"type": "command", "command": logged(not all_rule_files),
+                                                                  "timeout": 30}]})
     return {"InstructionsLoaded": entries}
+
+
+def bench_settings(arm: str) -> dict[str, Any]:
+    """The memory stress test's hooks: in every setup, the log of each instruction file Claude Code loads (CLAUDE.md at the start
+    and after a compaction, each rule file on demand, with characters); in push, the hooks that hand over entries
+    (hooks/bench_push_hook.py): the task's best whole-project entries with its message, a scoped entry on the first touch of its
+    scope, and both again after a compaction."""
+    loads = loads_hook(sizes=True, all_rule_files=True)
+    if arm != "push":
+        return {"hooks": loads}
+    hook = f"python3 -B {CODE_IN_CONTAINER}/studies/claude_code/hooks/bench_push_hook.py"
+    memory = f"--memory {MEMORY_IN_CONTAINER}"
+    return {"hooks": {
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 30, "command": f"{hook} prompt {memory}"}]}],
+        "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|Grep|Glob|Bash",
+                         "hooks": [{"type": "command", "command": f"{hook} post {memory}", "timeout": 30}]}],
+        "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{hook} compact {memory}", "timeout": 30}]}],
+        **loads}}
 
 
 def md_reader_settings(mode: str = "append", drop_task_text: bool = False) -> dict[str, Any]:
@@ -1316,15 +1381,16 @@ def git_memory_settings(refresh: bool = False) -> dict[str, Any]:
         "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": f"{hook} compact {memory}", "timeout": 30}]}]}}
 
 
-def mcp_config(saving: bool = False) -> dict[str, Any]:
+def mcp_config(saving: bool = False, always: bool = False) -> dict[str, Any]:
     """memory_search and memory_fetch (and, with ``saving``, memory_save) as an MCP server over the same store. With ``saving`` (the
     gitlive arm) the tools are always loaded: Claude Code otherwise defers an add-on server's tools behind a tool-search step, and in
     the fair test's new session Claude grepped the code for three saved facts instead of loading memory_search (Nov 17). CLAUDE.md
-    needs no lookup either: it is always in the prompt."""
+    needs no lookup either: it is always in the prompt. ``always`` (the memory stress test's search and push setups): the tools
+    are always loaded too, without the save tool."""
     server: dict[str, Any] = {"command": "python3", "args": [
         "-B", f"{CODE_IN_CONTAINER}/studies/claude_code/hooks/memory_mcp.py", "--memory", MEMORY_IN_CONTAINER]
         + (["--saving"] if saving else [])}
-    if saving:
+    if saving or always:
         server["alwaysLoad"] = True
     return {"mcpServers": {"memory": server}}
 
@@ -1336,6 +1402,8 @@ def exec_env(plan: SeriesPlan) -> list[str]:
            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"}  # auto memory ON in every arm, as the design says, whatever the default is
     if plan.arm in LIVE_GIT:  # our layer replaces Claude Code's built-in memory: with both on, Claude saved to its auto memory
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"  # (which it also calls "memory") and never to ours (the fair trial, Nov 17)
+    if plan.ruleset == "bench" and plan.arm == "none":  # the memory stress test's floor: no memory at all
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     if plan.window:
         env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(plan.window)
     if plan.proxy:
@@ -1356,6 +1424,11 @@ def claude_argv(plan: SeriesPlan, name: str, *, budget_usd: float, resume: str |
     inner = command(budget_usd=budget_usd, resume=resume, model=plan.model, claude=CLAUDE_IN_CONTAINER)
     inner += ["--disallowedTools", *DISALLOWED]
     if plan.arm in OURS or plan.arm in MD_COPIERS or (plan.ruleset in CAPTURE_SCHEDULES and plan.arm in ("auto", "mdlog", "mdask")):
+        inner += ["--settings", HOOKS_IN_CONTAINER]
+    if plan.ruleset == "bench":  # the load log in every setup; the store's search tools in search and push
+        if plan.arm in BENCH_STORE_ARMS:
+            at = inner.index("--permission-mode")
+            inner = inner[:at] + list(MCP_TOOLS) + inner[at:] + ["--mcp-config", MCP_IN_CONTAINER, "--strict-mcp-config"]
         inner += ["--settings", HOOKS_IN_CONTAINER]
     if plan.arm in GIT_ARMS:
         at = inner.index("--permission-mode")
@@ -1516,7 +1589,7 @@ def memory_service(plan: SeriesPlan, service: Callable[..., Any] | None):
     start, servers = service or start_memory_service, []
     capture = CAPTURE_SCHEDULES.get(plan.ruleset)
     try:
-        if plan.arm in GIT_ARMS:
+        if plan.arm in GIT_ARMS or (plan.ruleset == "bench" and plan.arm in BENCH_STORE_ARMS):
             servers.append(start(plan))
             if capture is not None and capture.detour_kind == "code":
                 servers.append(start(plan, folder=plan.out / "memory-detour"))
@@ -1607,7 +1680,25 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
         build_ops(ops_start)
     earlier, session_id, reported_total = earlier_state(plan, first)
     folder_items: list[dict[str, Any]] = []
-    if plan.arm in MEMORY_ARMS:
+    bench = None
+    if plan.ruleset == "bench":  # the memory stress test: the size's files, its store, its hooks
+        bench = bench_memory.load_bench(plan.memory)
+        if plan.arm in BENCH_STORE_ARMS and not (plan.memory / "git" / "index.json").exists():
+            raise RuntimeError(f"the {plan.arm} setup needs the size's git store (bench_memory store, on the machine)")
+        if earlier is None:  # what the scorer reads, kept with the run
+            import shutil
+            (plan.out / "bench").mkdir(exist_ok=True)
+            for name in ("entries.json", "tasks.json", "manifest.json"):
+                shutil.copyfile(plan.memory / name, plan.out / "bench" / name)
+            if plan.arm in bench_memory.FILE_SETUPS:
+                seed_project_memory(plan.memory / plan.arm, carry)
+        if plan.arm in BENCH_STORE_ARMS:
+            if not (plan.out / "memory" / "index.json").exists():
+                from studies.claude_code.git_memory import copy_memory
+                copy_memory(plan.memory / "git", plan.out / "memory")
+            (plan.out / "hooks" / "mcp.json").write_text(json.dumps(mcp_config(always=True), indent=1) + "\n")
+        (plan.out / "hooks" / "settings.json").write_text(json.dumps(bench_settings(plan.arm), indent=1) + "\n")
+    if plan.arm in MEMORY_ARMS and plan.ruleset != "bench":
         import shutil
         index = json.loads((plan.memory / "git" / "index.json").read_text())
         folder_items = [{"scope": r["scope"], "tests": r["tests"]} for r in index if r["kind"] == "folder"]
@@ -1632,7 +1723,8 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
         if capture is not None:  # each condition's own hooks and the load log (after the gitlive settings, which it extends)
             (plan.out / "hooks" / "settings.json").write_text(json.dumps(capture_settings(plan.arm, capture.inputs), indent=1) + "\n")
     record: dict[str, Any] = earlier or {
-        "arm": plan.arm, "model": plan.model, "opening": opening(plan.arm), "claude_version": claude_version(str(plan.claude_binary)),
+        "arm": plan.arm, "model": plan.model, "opening": None if bench else opening(plan.arm),
+        "claude_version": claude_version(str(plan.claude_binary)),
         "tasks": [r.task.id for r in plan.rounds], "sessions": [r.number for r in plan.rounds if r.new_session], "proxy": plan.proxy,
         "network": plan.network, "window": plan.window, "ruleset": plan.ruleset, "spacing": plan.spacing, "started": now(), "rounds": [], "spent_usd": 0.0, "ended_by": None, "batches": [],
         **({"capture": {"project": project, "said": [[at, list(keys)] for at, keys in capture.said], "tasks": capture.tasks,
@@ -1645,7 +1737,10 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
                         **({"inputs": capture.inputs} if capture.inputs != "capture" else {}),
                         **({"rules": [list(r) for r in scale_rules.rules(project)]} if capture.inputs == "scale" else {}),
                         **({"events": {"ends": VERSION_ENDS, "once": VERSION_ONCE}} if capture.inputs == "versions" else {})}}
-           if capture else {})}
+           if capture else {}),
+        **({"bench": {"size": bench["size"], "setup": plan.arm, "memory": str(plan.memory), "entries": len(bench["entries"]),
+                      "scored": sum(1 for e in bench["entries"] if e.get("scored")), "push_top_k": bench_memory.PUSH_TOP_K,
+                      "ceiling_max": bench_memory.CEILING_MAX}} if bench else {})}
     if record["tasks"] != [r.task.id for r in plan.rounds]:
         raise RuntimeError("the recorded series has other tasks than this plan")
     record.setdefault("batches", []).append({"first": first, "last": last, "started": now()})
@@ -1731,7 +1826,8 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
             if owner:  # Claude Code runs as root in the container; its folders go back to the runner's user
                 run(["docker", "exec", name, "chown", "-R", owner, CONFIG_IN_CONTAINER, *([MEMORY_IN_CONTAINER, READER_IN_CONTAINER]
                      if plan.arm in (*OURS, *LIVE_GIT, *COPIER_GIT) else [MEMORY_IN_CONTAINER] if plan.arm in GIT_ARMS else
-                     [READER_IN_CONTAINER] if plan.arm in MD_COPIERS else []), *([LOADS_IN_CONTAINER] if capture else [])],
+                     [READER_IN_CONTAINER] if plan.arm in MD_COPIERS else []), *([LOADS_IN_CONTAINER] if capture or bench else []),
+                 *([MEMORY_IN_CONTAINER] if bench and plan.arm in BENCH_STORE_ARMS else [])],
                     runner=runner, timeout=120)
             run(["docker", "rm", "-f", name], runner=runner, timeout=300)
             graded = ({"reward": None, "skipped": "question"} if round_.question else
@@ -1771,6 +1867,7 @@ def run_series(plan: SeriesPlan, *, execute: bool = False, per_call_usd: float, 
                    **({"detour_task": round_.task.id} if elsewhere else {}),
                    **({"auto_memory_swap": swap} if swap else {}),
                    **({"says": list(round_.says)} if capture else {}),
+                   **({"bench": {"restates": list(round_.restates)}} if bench else {}),
                    **({"asks": round_.asks} if round_.asks else {}),
                    **({"question": round_.prompt[len(QUESTION_HEAD):], "answer": result.get("result"),
                        "memory_tool_calls": sum(1 for t in seen.get("tools", []) if str(t.get("name", "")).startswith("mcp__memory__"))}
@@ -1839,9 +1936,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--network", help="the docker network with no way out but the proxy")
     parser.add_argument("--window", type=int, help="CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100000 to 1000000")
     parser.add_argument("--stop-on-break", action="store_true", help="end the series at the first task that breaks a rule")
-    parser.add_argument("--memory", type=Path, help="the memory arms: the folder git_memory build wrote")
+    parser.add_argument("--memory", type=Path, help="the memory arms: the folder git_memory build wrote; the bench: one size's folder")
     parser.add_argument("--questions", type=Path, help="a JSON list of {question, answer}, asked after the last task")
-    parser.add_argument("--ruleset", choices=(*OPENINGS, "gradual", "scaled", *FAIR_SCHEDULES, *CAPTURE_SCHEDULES), default="two",
+    parser.add_argument("--ruleset", choices=(*OPENINGS, "gradual", "scaled", "bench", *FAIR_SCHEDULES, *CAPTURE_SCHEDULES), default="two",
                         help="two: the 1 and the tests; six: the screening set; casual: three rules said in passing at task 3; "
                              "revise: the casual rules, then at task 7 the files line moves to the end")
     parser.add_argument("--largest", action="store_true", help="the --count tasks with the largest reference fixes, not a random draw")

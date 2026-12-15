@@ -342,6 +342,12 @@ class Memory:
             reply = {"rules": self.current()}
         elif op == "scoped_for":  # test D: the folder rules for touched paths
             reply = {"rules": self.scoped_for(list(request.get("paths") or []))}
+        elif op in ("bench_top", "bench_for"):  # the memory stress test's push setup (studies.claude_code.bench_memory)
+            from studies.claude_code import bench_memory
+            rows = (bench_memory.top_project_wide(self.index, str(request.get("text") or ""),
+                                                  int(request.get("k") or bench_memory.PUSH_TOP_K))
+                    if op == "bench_top" else bench_memory.scoped_for(self.index, list(request.get("paths") or [])))
+            reply = {"entries": [{"id": r.get("entry_id", r["id"]), "text": r["text"]} for r in rows]}
         elif op == "save":  # the hooks: the reader's rules and the record of each turn; test C's versions
             try:
                 reply = self.save(str(request.get("kind")), str(request.get("text", "")), scope=str(request.get("scope", "")),
