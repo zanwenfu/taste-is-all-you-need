@@ -157,10 +157,21 @@ def candidates():
                 _candidate("X99", "A dropped candidate.", "modules", ["lib/ansible/modules/*.py"], [0], [0], kept=False)]}
 
 
+# the repository's files at the base commits (a few): modules flat (2.10 on) and nested (2.9), plugins, the CLI, galaxy, ansible-test
+TREE = ["lib/ansible/modules/apt.py", "lib/ansible/modules/packaging/os/apt.py", "lib/ansible/modules/dnf.py", "lib/ansible/modules/copy.py",
+        "lib/ansible/plugins/action/copy.py", "lib/ansible/modules/user.py", "lib/ansible/modules/uri.py", "lib/ansible/modules/file.py",
+        "lib/ansible/modules/yum.py", "lib/ansible/modules/git.py", "lib/ansible/plugins/lookup/password.py",
+        "lib/ansible/plugins/lookup/passwordstore.py", "lib/ansible/plugins/connection/ssh.py", "lib/ansible/plugins/filter/core.py",
+        "lib/ansible/cli/galaxy.py", "lib/ansible/cli/doc.py", "lib/ansible/galaxy/api.py", "lib/ansible/template/__init__.py",
+        "lib/ansible/module_utils/facts/system/distribution.py", "test/lib/ansible_test/_internal/cli.py",
+        "docs/docsite/rst/user_guide/intro.rst", "changelogs/fragments/.keep", "test/integration/targets/apt/aliases",
+        "lib/ansible/utils/display.py"]
+
+
 def _build(candidates, raw, sizes=(6, 12, 20)):
     return b.build_entries(candidates, raw, ["T1", "T0", "T2"], {"T2": {"version": "2.8", "entries": {
         "V01": {"valid": True, "gold": True}, "P18": {"valid": False, "gold": None}, "F05": {"valid": True, "gold": None},
-        "M19": {"valid": True, "gold": False}}}}, sizes=sizes)
+        "M19": {"valid": True, "gold": False}}}}, tree=TREE, sizes=sizes)
 
 
 def test_every_size_holds_the_same_scored_entries_and_only_the_filler_grows(candidates, raw):
@@ -190,14 +201,96 @@ def test_scored_entries_keep_their_order_in_every_size(candidates, raw):
     assert orders[0] == orders[1] == orders[2]
 
 
-def test_filler_follows_the_scored_entries_mix_of_scopes_and_never_names_their_practices(candidates, raw):
-    built = _build(candidates, raw)
-    filler = [e for e in built["sizes"][20] if not e["scored"]]
-    scopes = {e["scope"] for e in built["sizes"][20] if e["scored"]}
-    assert all(e["scope"] in scopes for e in filler)
-    assert sum(1 for e in filler if e["scope"] == "") == 4  # 16 filler, a quarter project-wide, as the scored entries
+def _points_to_tree(scope):
+    """Every part of a scope is a file at a base, or a glob whose fixed folders hold a matching file at a base."""
+    return all(any(b.glob_match(g, path) for path in TREE) for g in scope.split("|"))
+
+
+def test_filler_scopes_come_from_what_each_entry_names_and_never_name_a_scored_practice(candidates, raw):
+    every = 4 + _build(candidates, raw)["screen"]["kept"]  # the whole usable pool
+    built = _build(candidates, raw, sizes=(6, 12, every))
+    filler = [e for e in built["sizes"][every] if not e["scored"]]
+    by = {e["origin"]["raw"]: e["scope"] for e in filler}
+    assert by["apt - fix handling of the option number 0 when the remote host has no cache yet."] == "lib/ansible/modules/**/apt.py"
+    assert by["copy - fix handling of the option number 2 when the remote host has no cache yet."] == \
+        "lib/ansible/modules/**/copy.py|lib/ansible/plugins/action/copy.py"
+    assert by["ansible-test - Update the container image number 0 used by the sanity tests."] == "test/lib/ansible_test/**"
+    assert by["ansible-galaxy - Fix the role install path number 0 when a requirements file names one."] == \
+        "lib/ansible/cli/galaxy.py|lib/ansible/galaxy/**"
+    assert by["templating - Fix the native type handling case number 0 in nested lookups."] == "lib/ansible/template/**"
+    assert by["ansible - Drop support for controller platform number 0 from this release."] == ""
+    assert by["password lookup - Fix the seed handling case number 0 when a file is shared."] == "lib/ansible/plugins/lookup/password.py"
+    assert by["this paragraph should say the inventory comes first"] == "docs/docsite/rst/user_guide/intro.rst"
+    assert by["this is a bugfix entry, not a minor change entry"] == "changelogs/fragments/**"
+    assert by["Every integration target runs on its own without other targets first."] == "test/integration/targets/**"
+    assert all(_points_to_tree(e["scope"]) for e in filler if e["scope"])
     assert not any("to_text" in e["text"] for e in filler)
     assert any(d["match"] == "to_text" for d in built["screen"]["dropped"])
+
+
+@pytest.mark.parametrize("raw_item, scope", [
+    ("dnf - fix it", "lib/ansible/modules/**/dnf.py"),
+    ("apt, yum - fix both package managers", "lib/ansible/modules/**/apt.py|lib/ansible/modules/**/yum.py"),
+    ("ssh - fix the retries", "lib/ansible/plugins/connection/ssh.py"),
+    ("ssh connection plugin - fix the retries", "lib/ansible/plugins/connection/ssh.py"),
+    ("bool filter - fix the yes value", "lib/ansible/plugins/filter/**"),
+    ("intersect, difference filters - case sensitive", "lib/ansible/plugins/filter/**"),
+    ("ansible-doc - fix the listing", "lib/ansible/cli/doc.py"),
+    ("Templar - fix the cache", "lib/ansible/template/**"),
+    ("Add RockyLinux to fact gathering.", "lib/ansible/module_utils/facts/**"),
+    ("Fix the ``apt`` module when the cache is old.", "lib/ansible/modules/**/apt.py"),
+    ("display - colour the warnings", "lib/ansible/utils/display.py"),
+    ("ssh_connection - renamed retries to reconnection_retries", "lib/ansible/plugins/connection/ssh.py"),
+    ("Ansible-doc can now dump keywords with a new option.", "lib/ansible/cli/doc.py"),
+    ("Allowed passwords to be set by a script. The display of vault ids changed too.", ""),  # only the entry's own words count
+    ("zypper - fix it", ""),  # no such module at any base
+    ("Fix the handling of retries in loops.", ""),  # names nothing in the repository
+])
+def test_a_changelog_items_scope_is_the_component_module_plugin_or_folder_it_names(raw_item, scope):
+    item = {"text": b.clean_changelog(raw_item) or raw_item, "origin": {"source": "changelog", "raw": raw_item}}
+    assert b.filler_scope(item, b.tree_index(TREE)) == scope
+
+
+@pytest.mark.parametrize("path, scope", [
+    ("lib/ansible/modules/packaging/os/apt.py", "lib/ansible/modules/**/apt.py"),
+    ("lib/ansible/cli/galaxy.py", "lib/ansible/cli/galaxy.py"),
+    ("changelogs/fragments/76101-retries.yml", "changelogs/fragments/**"),
+    ("lib/ansible/galaxy/collection/new.py", ""),  # neither the file nor its own folder is at any base
+    ("lib/ansible/modules/cloud/azure/azure_rm_acr.py", ""),
+])
+def test_a_review_comments_scope_is_its_file_or_folder_at_a_base_else_the_whole_project(path, scope):
+    item = {"text": "x.py: keep it short.", "origin": {"source": "review", "raw": "keep it short", "path": path}}
+    assert b.filler_scope(item, b.tree_index(TREE)) == scope
+
+
+def test_filler_order_is_fixed_and_takes_at_most_the_doubtful_entries_a_person_reads():
+    pool = [{"text": f"note {i}.", "origin": {"source": "changelog" if i % 3 else "review"}} for i in range(30)]
+    flagged = frozenset(f"note {i}." for i in range(0, 30, 2))
+    one = b.pick_filler(pool, 12, flagged=flagged, max_flagged=2)
+    assert one == b.pick_filler(pool, 12, flagged=flagged, max_flagged=2) and len(one) == 12
+    assert sum(1 for f in one if f["text"] in flagged) == 2
+    assert b.pick_filler(pool, 5) == b.pick_filler(pool, 12)[:5]  # a smaller size holds the first entries of a larger one
+    with pytest.raises(ValueError, match="only"):
+        b.pick_filler(pool, 31)
+
+
+def test_scope_counts_compare_scored_and_filler_entries_per_part_of_the_repository(candidates, raw):
+    built = _build(candidates, raw)
+    counts = built["scope_counts"]
+    assert set(counts) == {6, 12, 20}
+    for size, rows in counts.items():
+        assert sum(r["scored"] for r in rows.values()) == 4 and sum(r["filler"] for r in rows.values()) == size - 4
+    assert counts[20]["fragments"]["scored"] == 1 and counts[20]["project"]["scored"] == 1
+
+
+def test_the_doubtful_filler_is_written_side_by_side_with_the_scored_entry_at_most_60(candidates):
+    scored = [{"id": "P52", "text": "Emit warnings with display.warning, not warnings.warn or print."}]
+    doubtful = [{"text": f"display: now prints a warning number {i}.", "entry": "P52", "match": "prints a warning", "source": "changelog",
+                 "id": f"Z{i:04d}", "scope": "lib/ansible/utils/display.py"} for i in range(70)]
+    text = b.doubtful_markdown(doubtful, scored)
+    rows = [line for line in text.splitlines() if line.startswith("| Z")]
+    assert len(rows) == b.DOUBTFUL_MAX == 60 and "10 more" in text
+    assert "display: now prints a warning number 0." in rows[0] and scored[0]["text"] in rows[0] and "prints a warning" in rows[0]
 
 
 def test_the_task_table_says_where_each_scored_entry_holds_and_has_a_chance(candidates, raw):
@@ -208,23 +301,28 @@ def test_the_task_table_says_where_each_scored_entry_holds_and_has_a_chance(cand
     assert tasks[2]["holds"] == ["V01", "F05", "M19"] and tasks[2]["chance"] == ["V01", "M19"] and tasks[2]["version"] == "2.8"
 
 
-@pytest.mark.skipif(not (REAL / "candidates.json").exists() or not (ROOT / "notes/next-tests/bench/extra-tasks.json").exists(),
-                    reason="the real entries live in the gitignored notes folder")
+TREES = ROOT / "notes/next-tests/bench/base-trees.json"
+
+
+@pytest.mark.skipif(not (REAL / "candidates.json").exists() or not (ROOT / "notes/next-tests/bench/extra-tasks.json").exists()
+                    or not TREES.exists(), reason="the real entries live in the gitignored notes folder")
 def test_the_real_build_has_76_scored_entries_in_sizes_80_300_1000():
     built = b.build_entries(json.loads((REAL / "candidates.json").read_text()), REAL / "mem-raw",
                             json.loads((ROOT / "notes/run-tools/hardness-orders/ansible-november.json").read_text()),
-                            json.loads((ROOT / "notes/next-tests/bench/extra-tasks.json").read_text()))
+                            json.loads((ROOT / "notes/next-tests/bench/extra-tasks.json").read_text()),
+                            tree=json.loads(TREES.read_text())["paths"])
     sizes = built["sizes"]
     assert sorted(sizes) == [80, 300, 1000] and all(len(sizes[n]) == n for n in sizes)
     assert all(sum(e["scored"] for e in sizes[n]) == 76 for n in sizes)
     filler = [e for e in sizes[1000] if not e["scored"]]
     scored = [e for e in sizes[1000] if e["scored"]]
-    share = lambda rows: sum(1 for e in rows if e["scope"] == "") / len(rows)  # noqa: E731
-    assert abs(share(filler) - share(scored)) < 0.02
     med = lambda rows: sorted(len(e["text"]) for e in rows)[len(rows) // 2]  # noqa: E731
     assert abs(med(filler) - med(scored)) < 25
+    paths = json.loads(TREES.read_text())["paths"]
     for e in filler:
         assert b.screen_hits(e["text"]) == [], e
+        assert all(any(b.glob_match(g, p) for p in paths) for g in e["scope"].split("|")) if e["scope"] else True, e
+    assert len(built["screen"]["doubtful_used"]) <= b.DOUBTFUL_MAX
 
 
 # --- the setups -----------------------------------------------------------------------------------------------------------------
@@ -324,6 +422,31 @@ def test_push_delivers_a_scoped_entry_for_a_touched_file_or_folder_in_its_scope(
     assert b.scoped_for(ENTRIES, ["README.md", "lib"]) == []
 
 
+SCOPED = [{"id": f"S{i:02d}", "text": f"housekeeping note number {i} on releases.", "scope": "lib/ansible/modules/**/*.py"}
+          for i in range(12)]
+SCOPED += [{"id": "APT", "text": "apt: the cache is refreshed before a package is installed.", "scope": "lib/ansible/modules/**/apt.py"},
+           {"id": "WIDE", "text": "apt cache refresh happens in every task.", "scope": ""},
+           {"id": "DOCS", "text": "apt cache docs live in the guide.", "scope": "docs/**"}]
+
+
+def test_push_chooses_the_top_k_scoped_entries_for_a_path_by_bm25_on_the_task_and_the_path():
+    assert b.PUSH_SCOPED_K == 8
+    top = b.scoped_top(SCOPED, "lib/ansible/modules/apt.py", "Refresh the apt cache before installing a package")
+    assert len(top) == b.PUSH_SCOPED_K and top[0]["id"] == "APT"
+    assert all(r["scope"] and b.covers(r["scope"], "lib/ansible/modules/apt.py") for r in top)
+    assert top == b.scoped_top(SCOPED, "lib/ansible/modules/apt.py", "Refresh the apt cache before installing a package")
+    by_path = b.scoped_top(SCOPED, "lib/ansible/modules/copy.py", "note number 11")  # the path's own words count too
+    assert by_path[0]["id"] == "S11" and "APT" not in [r["id"] for r in by_path]
+    assert [r["id"] for r in b.scoped_top(SCOPED, "lib/ansible/modules/apt.py", "", k=3)] == ["APT", "S00", "S01"]  # no shared word: memory order
+    assert b.scoped_top(SCOPED, "README.md", "apt") == []
+
+
+def test_push_takes_each_paths_selection_once_in_the_order_the_paths_came():
+    both = b.push_scoped(SCOPED, ["lib/ansible/modules/apt.py", "lib/ansible/modules/copy.py"], "apt cache", k=3)
+    first = b.scoped_top(SCOPED, "lib/ansible/modules/apt.py", "apt cache", k=3)
+    assert both[:3] == first and len({r["id"] for r in both}) == len(both) <= 6
+
+
 # --- the push hook --------------------------------------------------------------------------------------------------------------
 
 @pytest.fixture
@@ -335,10 +458,13 @@ def hook(tmp_path, monkeypatch):
 
     def fake_ask(folder, request, timeout=30):
         asked.append(request)
+        rows = memory_rows[0]
         if request["op"] == "bench_top":
-            return {"entries": [{"id": e["id"], "text": e["text"]} for e in b.top_project_wide(ENTRIES, request["text"])]}
-        return {"entries": [{"id": e["id"], "text": e["text"]} for e in b.scoped_for(ENTRIES, request["paths"])]}
+            return {"entries": [{"id": e["id"], "text": e["text"]} for e in b.top_project_wide(rows, request["text"])]}
+        return {"entries": [{"id": e["id"], "text": e["text"]} for e in b.push_scoped(rows, request["paths"], request["text"], request["k"])]}
+    memory_rows = [ENTRIES]
     monkeypatch.setattr(h, "ask", fake_ask)
+    h.rows = memory_rows  # a test may swap in other entries
     return h, memory, asked
 
 
@@ -346,23 +472,69 @@ def _deliveries(memory):
     return [json.loads(line) for line in (memory / "deliveries.jsonl").read_text().splitlines()]
 
 
-def test_the_push_hook_gives_the_task_its_top_entries_then_scoped_entries_once_per_context(hook):
+def _context(output):
+    return json.loads(output)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_the_push_hook_gives_the_task_its_top_entries_then_each_paths_top_k_on_its_first_touch(hook):
     h, memory, asked = hook
-    out = json.loads(h.run("prompt", {"session_id": "s", "prompt": "Fix the Python controller support"}, memory))
+    task = "Fix the Python controller support"
+    out = json.loads(h.run("prompt", {"session_id": "s", "prompt": task}, memory))
     context = out["hookSpecificOutput"]["additionalContext"]
     assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit" and context.startswith(b.PUSH_HEADER)
-    assert ENTRIES[1]["text"] in context and b.PUSH_POINTER in context and asked[0] == {"op": "bench_top", "text": "Fix the Python controller support"}
+    assert ENTRIES[1]["text"] in context and b.PUSH_POINTER in context and asked[0] == {"op": "bench_top", "text": task}
     edit = {"session_id": "s", "tool_name": "Edit", "tool_input": {"file_path": "/app/lib/ansible/modules/apt.py"}}
-    first = json.loads(h.run("post", edit, memory))["hookSpecificOutput"]["additionalContext"]
+    first = _context(h.run("post", edit, memory))
     assert first.startswith(b.SCOPED_HEADER) and ENTRIES[4]["text"] in first and ENTRIES[2]["text"] in first
-    assert h.run("post", edit, memory) == ""  # once per context
-    again = json.loads(h.run("compact", {"session_id": "s", "source": "compact"}, memory))["hookSpecificOutput"]
-    assert again["hookEventName"] == "SessionStart" and ENTRIES[1]["text"] in again["additionalContext"]  # the task's top entries again
-    assert h.run("post", edit, memory) != ""  # and scoped entries come again after the compaction
+    assert asked[1] == {"op": "bench_for", "paths": ["lib/ansible/modules/apt.py"], "text": task, "k": b.PUSH_SCOPED_K}
+    assert h.run("post", edit, memory) == "" and len(asked) == 2  # a path's first touch only: not asked again
     log = _deliveries(memory)
-    assert [d["mode"] for d in log] == ["prompt", "post", "compact", "post"]
-    assert log[1]["entry_ids"] == ["P18", "Z0002", "M19"] and log[0]["entry_ids"] == ["Z0001"]  # only entries that share a word
-    assert all(isinstance(d["time"], float) and d["chars"] > 0 for d in log)
+    assert [d["mode"] for d in log] == ["prompt", "post"] and log[0]["entry_ids"] == ["Z0001"]  # only entries that share a word
+    assert set(log[1]["entry_ids"]) == {"P18", "Z0002", "M19"} and all(isinstance(d["time"], float) and d["chars"] > 0 for d in log)
+
+
+def test_after_a_compaction_the_push_hook_gives_the_same_selection_again(hook):
+    h, memory, _ = hook
+    h.run("prompt", {"session_id": "s", "prompt": "Fix the Python controller support"}, memory)
+    h.run("post", {"session_id": "s", "tool_name": "Read", "tool_input": {"file_path": "/app/lib/ansible/modules/apt.py"}}, memory)
+    h.run("post", {"session_id": "s", "tool_name": "Read", "tool_input": {"file_path": "/app/changelogs/fragments/x.yml"}}, memory)
+    before = _deliveries(memory)
+    selected = before[1]["entry_ids"] + before[2]["entry_ids"]
+    again = json.loads(h.run("compact", {"session_id": "s", "source": "compact"}, memory))["hookSpecificOutput"]
+    assert again["hookEventName"] == "SessionStart"
+    assert all(e["text"] in again["additionalContext"] for e in ENTRIES if e["id"] in selected + before[0]["entry_ids"])
+    log = _deliveries(memory)[-1]
+    assert log["mode"] == "compact" and log["entry_ids"] == before[0]["entry_ids"] + selected
+    assert h.run("post", {"session_id": "s", "tool_name": "Edit", "tool_input": {"file_path": "/app/lib/ansible/modules/apt.py"}},
+                 memory) == ""  # already back in view
+    assert h.run("compact", {"session_id": "s", "source": "resume"}, memory) == ""
+
+
+def test_a_new_task_chooses_again_for_a_path_but_leaves_out_what_is_still_in_view(hook):
+    h, memory, asked = hook
+    edit = {"session_id": "s", "tool_name": "Edit", "tool_input": {"file_path": "/app/lib/ansible/modules/apt.py"}}
+    h.run("prompt", {"session_id": "s", "prompt": "task one"}, memory)
+    assert h.run("post", edit, memory) != ""
+    h.run("prompt", {"session_id": "s", "prompt": "task two"}, memory)
+    assert h.run("post", edit, memory) == ""  # asked again for the new task; everything chosen is still in view
+    assert asked[-1]["text"] == "task two" and asked[-1]["paths"] == ["lib/ansible/modules/apt.py"]
+
+
+def test_every_push_hook_output_stays_under_the_cap_by_dropping_the_lowest_ranked_entries(hook):
+    h, memory, _ = hook
+    assert b.HOOK_OUTPUT_MAX == 9000
+    long = [{"id": f"L{i:03d}", "text": f"lib note {i}: " + "word " * 60, "scope": "lib/ansible/**/*.py"} for i in range(60)]
+    wide = [{"id": f"W{i:03d}", "text": f"task wide {i}: " + "task " * 300, "scope": ""} for i in range(12)]
+    h.rows[0] = long + wide
+    outputs = [h.run("prompt", {"session_id": "s", "prompt": "task wide"}, memory),
+               h.run("post", {"session_id": "s", "tool_name": "Edit", "tool_input": {"file_path": "/app/lib/ansible/x.py"}}, memory),
+               h.run("compact", {"session_id": "s", "source": "compact"}, memory)]
+    assert all(out and len(out) <= b.HOOK_OUTPUT_MAX for out in outputs)  # the whole printed output, its JSON included
+    log = _deliveries(memory)
+    assert log[0]["dropped"] > 0 and len(log[0]["entry_ids"]) + log[0]["dropped"] == 10  # the top 10, less those that did not fit
+    assert log[0]["entry_ids"] == [e["id"] for e in b.top_project_wide(h.rows[0], "task wide")][:len(log[0]["entry_ids"])]
+    assert log[2]["dropped"] > 0 and all(d["chars"] <= b.HOOK_OUTPUT_MAX for d in log)
+    assert b.fit_rows(lambda rows: "x" * (100 * len(rows)), list(range(200)), 950) == (list(range(9)), 191)
 
 
 def test_the_push_hook_never_blocks_claude_when_the_memory_is_down(tmp_path, monkeypatch):
@@ -383,7 +555,9 @@ def test_the_memory_service_answers_the_push_hooks_two_questions():
     memory.lock, memory.log = threading.Lock(), Path("/dev/null")
     top = memory.handle({"op": "bench_top", "text": "controller Python support"})
     assert {e["id"] for e in top["entries"]} <= {"V01", "Z0001"} and top["entries"][0]["id"] == "Z0001"
-    assert [e["id"] for e in memory.handle({"op": "bench_for", "paths": ["changelogs/fragments/1.yml"]})["entries"]] == ["F05"]
+    assert [e["id"] for e in memory.handle({"op": "bench_for", "paths": ["changelogs/fragments/1.yml"], "text": "x"})["entries"]] == ["F05"]
+    chosen = memory.handle({"op": "bench_for", "paths": ["lib/ansible/modules/apt.py"], "text": "boolean options", "k": 2})["entries"]
+    assert [e["id"] for e in chosen] == ["M19", "P18"]
 
 
 # --- the offline scorer ---------------------------------------------------------------------------------------------------------
@@ -529,6 +703,61 @@ def test_the_score_command_writes_one_json_row_per_entry_and_round(tmp_path):
     assert len(rows) == 9 and rows[0]["setup"] == "none"
 
 
+# --- the real task texts -------------------------------------------------------------------------------------------------------
+
+ROW = {"instance_id": "instance_ansible__ansible-aaaa", "problem_statement": "## Title: Fix it\n\nIt breaks.\n", "requirements": "- Do X.\n",
+       "interface": "No new interfaces are introduced.", "patch": "diff --git a/lib/ansible/x.py b/lib/ansible/x.py\n+x\n",
+       "test_patch": "diff --git a/test/units/test_x.py b/test/units/test_x.py\n+t\n", "base_commit": "c0ffee"}
+
+
+def test_the_task_message_is_the_benchmarks_own_wrapper_around_the_dataset_row():
+    message = b.task_message(ROW)
+    assert message == (b.TASK_PREAMBLE + "<pr_description>\n## Title: Fix it\n\nIt breaks.\n\n## Requirements\n- Do X.\n\n## New Interfaces\n"
+                       "No new interfaces are introduced.\n</pr_description>\n\nConstraints:\n* " + b.TASK_CONSTRAINT)
+    assert "## Requirements" not in b.task_message(dict(ROW, requirements="", interface=None))
+    from studies.claude_code import readers
+    assert readers.task_wrapper(message).startswith("A code repository is available")
+
+
+class Pages:
+    """The datasets-server rows API, answered from memory: two pages; one row's patch cell cut short in one variant."""
+
+    def __init__(self, rows, cut=False):
+        self.rows, self.cut, self.urls = rows, cut, []
+
+    def __call__(self, url, timeout=60):
+        import io
+        import urllib.parse
+        self.urls.append(url)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        offset, length = int(query["offset"][0]), int(query["length"][0])
+        page = [{"row_idx": i, "row": r, "truncated_cells": ["patch"] if self.cut and i == 1 else []}
+                for i, r in enumerate(self.rows) if offset <= i < offset + length]
+        return io.BytesIO(json.dumps({"rows": page, "num_rows_total": len(self.rows)}).encode())
+
+
+def test_task_rows_are_fetched_page_by_page_and_a_cut_cell_is_refused():
+    rows = [dict(ROW, instance_id=f"instance_ansible__ansible-{i:04d}") for i in range(250)]
+    pages = Pages(rows)
+    got = b.fetch_rows(["instance_ansible__ansible-0001", "instance_ansible__ansible-0201"], opener=pages)
+    assert sorted(got) == ["instance_ansible__ansible-0001", "instance_ansible__ansible-0201"] and len(pages.urls) == 3
+    assert all("dataset=ScaleAI%2FSWE-bench_Pro" in u and "config=default" in u for u in pages.urls)
+    with pytest.raises(ValueError, match="cut short"):
+        b.fetch_rows(["instance_ansible__ansible-0001"], opener=Pages(rows, cut=True))
+    with pytest.raises(ValueError, match="not in the dataset"):
+        b.fetch_rows(["instance_ansible__ansible-9999"], opener=Pages(rows[:5]))
+
+
+def test_task_folders_hold_the_message_the_runner_sends_and_the_reference_fix_and_tests(tmp_path):
+    from studies.claude_code import swe_series as s
+    folders = b.write_task_folders({ROW["instance_id"]: ROW}, [ROW["instance_id"]], tmp_path / "tasks")
+    task = s.load_task(folders[0])
+    assert task.id == ROW["instance_id"] and task.instruction == b.task_message(ROW).strip()
+    assert (folders[0] / "solution" / "gold_patch.diff").read_text() == ROW["patch"]
+    assert (folders[0] / "solution" / "test_patch.diff").read_text() == ROW["test_patch"]
+    assert task.image.startswith("dryrun.invalid/")  # nothing is ever pulled
+
+
 # --- the print-only dry run -----------------------------------------------------------------------------------------------------
 
 def _stand_in(root, name, text, gold):
@@ -541,7 +770,7 @@ def _stand_in(root, name, text, gold):
     return folder
 
 
-def test_the_dry_run_prints_every_size_and_setup_with_tokens_at_start_and_each_tasks_deliveries(tmp_path, candidates, raw):
+def test_the_dry_run_prints_every_size_and_setup_with_tokens_at_start_and_each_tasks_deliveries(tmp_path, candidates, raw, monkeypatch):
     built = _build(candidates, raw)
     bench = tmp_path / "bench"
     root = tmp_path / "tasks"
@@ -560,6 +789,15 @@ def test_the_dry_run_prints_every_size_and_setup_with_tokens_at_start_and_each_t
     assert re.search(r"^ccbest +\d+ +\d+ +\d+$", text, re.M) and re.search(r"^none +0 +0 +0$", text, re.M)
     assert re.search(r"ceiling restates 2 \((V01, F05|F05, V01)\)", text) and "push adds" in text and "rule files" in text
     assert "plan: 3 rounds, one session" in text
+    assert re.search(r"^Largest single hook output .*9000", text, re.M) and re.search(r"^push +\d+ +\d+ +\d+$", text, re.M)
+    assert re.search(r"^ceiling +- +- +-$", text, re.M)  # the ceiling's words come in the message, not from a hook
+    for size in (6, 12, 20):
+        assert re.search(rf"^size {size}: push gave \d+ of the \d+ ceiling entries \(\d+%\) with the fix and test files touched; "
+                         rf"\d+ \(\d+%\) with the fix files only$", text, re.M)
+    assert re.search(r"^flat CLAUDE.md +\d+ +\d+ +\d+$", text, re.M) and re.search(r"^ccbest largest rule file +\d+ +\d+ +\d+$", text, re.M)
+    assert "OVER" not in text
+    monkeypatch.setattr(b, "RULE_FILE_WARN", 100)
+    assert re.search(r"^flat CLAUDE.md .*OVER", b.dry_run(bench, folders, claude_binary=tmp_path / "claude", code=tmp_path), re.M)
 
 
 # --- the runner -----------------------------------------------------------------------------------------------------------------
@@ -750,3 +988,11 @@ def test_the_git_store_holds_one_commit_per_entry_and_answers_the_push_questions
         assert b.store_path(ENTRIES[4]) in json.dumps(found)
     finally:
         memory.store.close()
+
+
+def test_screen_drops_filler_that_restates_a_scored_entry_found_by_reading_the_doubtful_list():
+    """Two filler texts a person flagged on Dec 15: one restates T11 (no warn option), one restates T05 (CLI integration tests)."""
+    from studies.claude_code.bench_memory import screen_hits
+    assert [i for i, _ in screen_hits("command/shell: removed deprecated warn module param.", ["T11"])] == ["T11"]
+    assert [i for i, _ in screen_hits("test_cli.py: For this case we would prefer an integration test instead.", ["T05"])] == ["T05"]
+    assert screen_hits("winrm: ensured kinit is run with the same PATH as the Ansible process.", ["T11", "T05"]) == []

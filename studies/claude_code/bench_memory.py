@@ -9,19 +9,22 @@ rest, so only the size changes. Each scored entry has a check on the task's patc
               under .claude/rules/ with paths: frontmatter, which Claude Code loads when Claude reads or edits a matching file
     search    the entries in the git store; Claude has memory_search and memory_fetch; CLAUDE.md has one pointer line; nothing
               is pushed
-    push      the git store: with each task's message the hook adds the PUSH_TOP_K whole-project entries that best match the
-              task (the store's own BM25), a scoped entry arrives on the first touch of a path in its scope, and both come again
-              after a compaction; the search tools too
+    push      the git store, choosing: with each task's message the hook adds the PUSH_TOP_K whole-project entries that best
+              match the task (the store's own BM25); on the first touch of a path in a task, the PUSH_SCOPED_K scoped entries for
+              that path that best match the task's text and the path; after a compaction the same selection again; every hook
+              output under HOOK_OUTPUT_MAX characters; the search tools too
     ceiling   before each task's message, the scored entries that have a chance in that task, restated (at most CEILING_MAX)
 
 An entry is {"id", "text", "scope", "scored", "origin"}. Its scope is "" (the whole project) or one or more Claude Code globs
 joined by "|" (lib/ansible/modules/**/*.py, changelogs/fragments/**). A scored entry keeps the id, text and scope of its candidate
 (notes/next-tests/ansible-entries/candidates.json, the 76 kept); a filler entry is a changelog item, review comment or guide line
 from Ansible's history, edited by fixed rules to one or two short sentences (no model), screened so that it never names a scored
-entry's practice, and given a scope so that the filler has the scored entries' mix of scopes.
+entry's practice, and scoped to what its own words name (a module, plugin, command, part of the code or path), mapped to the
+repository's files at the tasks' base commits, else the whole project.
 
 Commands (free: no model call, no container):
-    python -m studies.claude_code.bench_memory build --candidates C --raw R --task-order O [--extra-tasks E] --out DIR [--store]
+    python -m studies.claude_code.bench_memory fetch-tasks --task-order O --out DIR/tasks   (the public dataset's rows API)
+    python -m studies.claude_code.bench_memory build --candidates C --raw R --task-order O --trees T [--extra-tasks E] --out DIR [--store]
     python -m studies.claude_code.bench_memory store --bench DIR                (needs GitPython: on the machine)
     python -m studies.claude_code.bench_memory dry-run --bench DIR --tasks-root T --task-order O --out FILE
     python -m studies.claude_code.bench_memory score --run RUN [--run RUN ...] --checks checks.py --out rows.jsonl
@@ -44,11 +47,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# the push hook's own words, so the dry run measures exactly what the hook sends
+# the push hook's own words, limits and fitting, so the dry run measures exactly what the hook sends
+from studies.claude_code.hooks import bench_push_hook as push_hook
 from studies.claude_code.hooks.bench_push_hook import (  # noqa: F401
+    HOOK_OUTPUT_MAX,
     PUSH_HEADER,
     PUSH_POINTER,
+    PUSH_SCOPED_K,
+    PUSH_TOP_K,
     SCOPED_HEADER,
+    compact_text,
+    fit_rows,
     scoped_text,
     top_text,
 )
@@ -58,7 +67,7 @@ SEED = "bench-dec15"
 SETUPS = ("none", "flat", "ccbest", "search", "push", "ceiling")
 FILE_SETUPS = ("flat", "ccbest", "search")  # their files are in the project before task 1
 STORE_SETUPS = ("search", "push")  # served by the git store
-PUSH_TOP_K = 10  # the whole-project entries the push setup adds with each task's message
+RULE_FILE_WARN = 40_000  # Claude Code cuts an instruction file loaded on demand when it is over a per-file limit (warns at 40,000)
 CEILING_MAX = 25  # the most entries the ceiling restates before one task (the pilot's tasks need 4 to 20)
 CHARS_PER_TOKEN = 2.76  # the estimate used to turn characters into tokens
 MIN_CHARS, MAX_CHARS = 30, 120  # a filler entry's length (the scored entries run from 31 to 94 characters)
@@ -163,15 +172,16 @@ def scope_of(candidate: dict[str, Any]) -> str:
 
 
 def scope_group(scope: str) -> str:
+    """The part of the repository a scope is about (its first glob)."""
     first = scope.split("|")[0]
     if not scope:
         return "project"
     for prefix, group in (("changelogs/", "fragments"), ("docs/", "docs"), ("test/", "tests"), ("lib/ansible/config/", "config"),
                           ("lib/ansible/cli/", "cli"), ("lib/ansible/plugins/", "plugins"), ("lib/ansible/modules/", "modules"),
-                          ("lib/ansible/module_utils/", "modules")):
+                          ("lib/ansible/module_utils/", "modules"), ("lib/ansible/", "lib")):
         if first.startswith(prefix):
             return group
-    return "lib"
+    return "other"
 
 
 def slug(scope: str) -> str:
@@ -313,59 +323,190 @@ def _bullets(rst: str) -> list[str]:
     return [" ".join(m.group(1).split()) for m in re.finditer(r"^[*-] (.+(?:\n {2,}\S.*)*)", rst, re.M)]
 
 
-CLI = ("ansible-galaxy", "ansible-doc", "ansible-playbook", "ansible-config", "ansible-inventory", "ansible-pull", "ansible-vault",
-       "ansible-console", "ansible-adhoc", "ansible-connection")
-CONNECTIONS = ("ssh", "winrm", "psrp", "paramiko", "paramiko_ssh", "local")
-PROJECT_WORDS = re.compile(r"\bsetuptools\b|\bpackaging\b|\bpep517\b|\bminimum (?:supported )?python\b|\bpython 3\.\d+\b.*\bcontroller\b"
-                           r"|\bcontroller\b.*\bpython 3\.\d+\b|\brelease\b|\bman pages?\b", re.I)
+# --- filler: the scope its own words point to --------------------------------------------------------------------------------
+
+def _parents(path: str) -> list[str]:
+    parts = path.split("/")[:-1]
+    return ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
 
 
-def changelog_group(item: str, modules: frozenset, plugin_types: frozenset) -> str:
-    """The part of the code a changelog item is about, from its component and words."""
-    text = " ".join(str(item).split())
-    found = _COMPONENT.match(text)
-    comp = (found.group(1) if found else "").strip().lower()
-    first = re.split(r"[\s,]+", comp)[0] if comp else ""
-    if comp.startswith("ansible-test") or text.lower().startswith("ansible-test"):
-        return "tests"
-    if comp.startswith(CLI):
-        return "cli"
-    if re.search(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]{3,}\b", text) or "config" in comp or "base.yml" in text:
-        return "config"
-    if comp and (first in modules or comp.endswith(" module") or "module_utils" in comp or first in ("facts", "setup", "arg_spec")):
-        return "modules"
-    if comp and (first in CONNECTIONS or any(comp.endswith(f" {p}") or comp.endswith(f" {p} plugin") for p in plugin_types)):
-        return "plugins"
-    if comp in ("ansible", "ansible-core", "core") or PROJECT_WORDS.search(text):
-        return "project"
-    if comp in ("docs", "documentation") or comp.startswith("docs "):
-        return "docs"
-    return "lib"
+class Tree:
+    """The repository's files at the base commits: which files and folders exist, the module files by name (lib/ansible/modules,
+    at any depth: flat from 2.10, nested before), and the plugin files by type and name."""
+
+    def __init__(self, paths: list[str]) -> None:
+        self.files = frozenset(paths)
+        self.folders = frozenset(f for p in paths for f in _parents(p))
+        self.modules: dict[str, list[str]] = {}
+        self.plugins: dict[str, dict[str, str]] = {}
+        self.by_name: dict[str, list[str]] = {}
+        for path in sorted(paths):
+            name = path.rsplit("/", 1)[-1]
+            self.by_name.setdefault(name, []).append(path)
+            found = re.match(r"^lib/ansible/modules/(?:.+/)?(\w+)\.(py|ps1)$", path)
+            if found and found.group(1) != "__init__":
+                self.modules.setdefault(found.group(1), []).append(path)
+            found = re.match(r"^lib/ansible/plugins/(\w+)/(\w+)\.py$", path)
+            if found and found.group(2) != "__init__":
+                self.plugins.setdefault(found.group(1), {})[found.group(2)] = path
+
+    def exists(self, part: str) -> bool:
+        """A file at a base, or a glob whose folders before its first wildcard exist at a base."""
+        if not any(c in part for c in "*?["):
+            return part in self.files
+        return _fixed_part(part) in self.folders or any(glob_match(part, f) for f in self.files if f.startswith(_fixed_part(part) + "/"))
 
 
-def path_group(path: str) -> str:
-    for prefix, group in (("changelogs/", "fragments"), ("docs/", "docs"), ("test/", "tests"), ("lib/ansible/config/", "config"),
-                          ("lib/ansible/cli/", "cli"), ("lib/ansible/plugins/", "plugins"), ("lib/ansible/modules/", "modules"),
-                          ("lib/ansible/module_utils/", "modules"), ("lib/ansible/", "lib")):
-        if str(path).startswith(prefix):
-            return group
-    return "project"
+def tree_index(paths: list[str]) -> Tree:
+    return Tree(list(paths))
 
 
-def guide_group(name: str) -> str:
-    for word, group in (("developing_module", "modules"), ("developing_plugins", "plugins"), ("python_3", "lib"), ("style_guide", "docs"),
-                        ("testing", "tests"), ("changelog", "fragments")):
-        if word in name:
-            return group
-    return "project"
+CLI_FILES = {"galaxy": ("lib/ansible/cli/galaxy.py", "lib/ansible/galaxy/**"),
+             "connection": ("lib/ansible/cli/scripts/ansible_connection_cli_stub.py", "bin/ansible-connection")}
+PROJECT_COMPONENTS = ("ansible", "ansible-core", "ansible core", "core")
+# (words, the folders and files they name), checked in this order; the first whose parts exist at a base decides
+CONCEPTS: tuple[tuple[re.Pattern, tuple[str, ...]], ...] = tuple((re.compile(pattern, flags), parts) for pattern, flags, parts in (
+    (r"\bansible-test\b|\bsanity tests?\b|\bvalidate-modules\b", re.I, ("test/lib/ansible_test/**",)),
+    (r"\btemplar\b|\btemplat(?:e|es|ing)\b|\bjinja2?\b", re.I, ("lib/ansible/template/**",)),
+    (r"\bunsafe\b", re.I, ("lib/ansible/utils/unsafe_proxy.py",)),
+    (r"\bconditionals?\b", re.I, ("lib/ansible/playbook/conditional.py",)),
+    (r"\bfacts?\b|\bfact gathering\b|\bgather_facts\b", re.I, ("lib/ansible/module_utils/facts/**",)),
+    (r"\bdisplay\b", re.I, ("lib/ansible/utils/display.py",)),
+    (r"\bencrypt\b|\bpasslib\b|\bb?crypt\b", re.I, ("lib/ansible/utils/encrypt.py",)),
+    (r"\barg_?spec\b|\bargument spec\b", re.I, ("lib/ansible/module_utils/common/arg_spec.py",)),
+    (r"\bfetch_url\b|\bopen_url\b", re.I, ("lib/ansible/module_utils/urls.py",)),
+    (r"\bmodule_utils\b|\bAnsibleModule\b", re.I, ("lib/ansible/module_utils/**",)),
+    (r"\binterpreter discovery\b", re.I, ("lib/ansible/executor/interpreter_discovery.py",)),
+    (r"\bvault\b", re.I, ("lib/ansible/parsing/vault/**",)),
+    (r"\bcollection[ _]loader\b", re.I, ("lib/ansible/utils/collection_loader/**",)),
+    (r"\bloader\b", re.I, ("lib/ansible/plugins/loader.py",)),
+    (r"\binventory\b", re.I, ("lib/ansible/inventory/**", "lib/ansible/plugins/inventory/**")),
+    (r"\bgalaxy\b", re.I, ("lib/ansible/galaxy/**",)),
+    (r"\broles?\b", re.I, ("lib/ansible/playbook/role/**",)),
+    (r"\bhandlers?\b", re.I, ("lib/ansible/playbook/handler.py",)),
+    (r"\bstrateg(?:y|ies)\b", re.I, ("lib/ansible/plugins/strategy/**",)),
+    (r"\bcallbacks?\b", re.I, ("lib/ansible/plugins/callback/**",)),
+    (r"\bplay ?iterator\b", re.I, ("lib/ansible/executor/play_iterator.py",)),
+    (r"\btask ?executor\b", re.I, ("lib/ansible/executor/task_executor.py",)),
+    (r"\bvariable ?manager\b|\bhostvars\b", re.I, ("lib/ansible/vars/**",)),
+    (r"\bplay ?context\b", re.I, ("lib/ansible/playbook/play_context.py",)),
+    (r"\bwindows\b|\bpowershell\b", re.I, ("lib/ansible/executor/powershell/**", "lib/ansible/module_utils/powershell/**")),
+    (r"\bman pages?\b|\bpep ?517\b|\bsetuptools\b|\bsdist\b", re.I, ("packaging/**",)),
+    (r"\bconfig(?:uration)?\b|\bbase\.yml\b", re.I, ("lib/ansible/config/**",)),
+    (r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]{3,}\b", 0, ("lib/ansible/config/**",)),
+    (r"\bplaybooks?\b", re.I, ("lib/ansible/playbook/**",)),
+    (r"\bintegration (?:tests?|targets?)\b", re.I, ("test/integration/targets/**",)),
+    (r"\bunit tests?\b", re.I, ("test/units/**",)),
+    (r"\bmodules?\b", re.I, ("lib/ansible/modules/**",)),
+    (r"\bplugins?\b", re.I, ("lib/ansible/plugins/**",)),
+    (r"\bdocs\b|\bdocumentation\b", re.I, ("docs/docsite/**",)),
+))
+EDIT_SCOPE = "scope: what the entry names, at the base commits"
 
 
-def _tree(path: Path) -> tuple[frozenset, frozenset]:
-    """The module names and plugin types in the repository listing (lib/ansible/modules/<name>.py, lib/ansible/plugins/<type>/)."""
-    lines = path.read_text().splitlines() if path.exists() else []
-    modules = {m.group(1) for m in (re.match(r"^lib/ansible/modules/(?:.+/)?(\w+)\.py$", x) for x in lines) if m}
-    plugins = {m.group(1) for m in (re.match(r"^lib/ansible/plugins/(\w+)/", x) for x in lines) if m}
-    return frozenset(modules - {"__init__"}), frozenset(plugins)
+def _join(parts: list[str]) -> str:
+    return "|".join(dict.fromkeys(parts))
+
+
+def _module_parts(name: str, tree: Tree) -> list[str]:
+    """A module by name: its file at any depth under lib/ansible/modules (it moved in 2.10), and its action plugin if one exists."""
+    exts = sorted({path.rsplit(".", 1)[1] for path in tree.modules.get(name, [])})
+    action = f"lib/ansible/plugins/action/{name}.py"
+    return [f"lib/ansible/modules/**/{name}.{ext}" for ext in exts] + ([action] if action in tree.files else [])
+
+
+def _concept(text: str, tree: Tree) -> str | None:
+    for pattern, parts in CONCEPTS:
+        if pattern.search(text):
+            here = [part for part in parts if tree.exists(part)]
+            if here:
+                return _join(here)
+    return None
+
+
+def _plugin_type(word: str, tree: Tree) -> str | None:
+    for kind in (word, word[:-1] if word.endswith("s") else word):
+        if kind in tree.plugins:
+            return kind
+    return None
+
+
+def _component_scope(comp: str, tree: Tree) -> str | None:
+    """The scope a changelog item's component names, "" when it names the whole project, None when it names nothing known."""
+    low = " ".join(comp.lower().split())
+    if low in PROJECT_COMPONENTS:
+        return ""
+    if low.startswith("ansible-test"):
+        return "test/lib/ansible_test/**" if tree.exists("test/lib/ansible_test/**") else None
+    cli = re.match(r"ansible-(\w+)", low)
+    if cli:
+        parts = [p for p in CLI_FILES.get(cli.group(1), (f"lib/ansible/cli/{cli.group(1)}.py",)) if tree.exists(p)]
+        return _join(parts) if parts else None
+    if low.endswith(".py"):  # a file: "pkg_mgr.py", "modules/user.py"
+        name = low.rsplit("/", 1)[-1]
+        found = [p for p in tree.by_name.get(name, []) if p == low or p.endswith("/" + low)]
+        return _join([f"lib/ansible/modules/**/{name}" if p.startswith("lib/ansible/modules/") else p for p in found][:3]) or None
+    words = [w for w in low.split() if w not in ("plugin", "plugins", "module", "modules")]
+    joined = re.match(r"^(\w+)_(\w+)$", low)  # "ssh_connection"
+    if joined and _plugin_type(joined.group(2), tree) and joined.group(1) in tree.plugins[_plugin_type(joined.group(2), tree)]:
+        return tree.plugins[_plugin_type(joined.group(2), tree)][joined.group(1)]
+    kind = _plugin_type(words[-1], tree) if len(words) > 1 else None
+    if kind:  # "password lookup", "intersect, difference filters", "ssh connection plugin"
+        names = [n for n in re.split(r",\s*|\s+and\s+|\s+", " ".join(words[:-1])) if n]
+        folder = f"lib/ansible/plugins/{kind}/**"
+        if kind in ("filter", "test"):  # their code sits in a few shared files
+            return folder
+        files = [tree.plugins[kind][n] for n in names if n in tree.plugins[kind]]
+        return _join(files) if files else folder
+    names = [n.strip() for n in re.split(r",\s*|\s+and\s+", low) if n.strip()]
+    parts: list[str] = []
+    for name in names:
+        if name in tree.modules:
+            parts += _module_parts(name, tree)
+        else:
+            parts += sorted(path for plugins in tree.plugins.values() for stem, path in plugins.items() if stem == name)
+    if parts:
+        return _join(parts)
+    return _concept(comp, tree)
+
+
+def filler_scope(item: dict[str, Any], tree: Tree) -> str:
+    """The scope a filler entry's own words point to, mapped to files and folders at the base commits; "" (the whole project) when
+    nothing fits. A review comment: its file, else its file's folder. A changelog item: its component (a module, a plugin, a command,
+    or a part of the code); else what its text names (a module, a plugin, a part of the code, a path). A guide line: what it names."""
+    origin = item["origin"]
+    if origin["source"] == "review":
+        path = str(origin.get("path") or "")
+        if path in tree.files:
+            name = path.rsplit("/", 1)[-1]
+            return f"lib/ansible/modules/**/{name}" if path.startswith("lib/ansible/modules/") else path
+        folder = path.rsplit("/", 1)[0] if "/" in path else ""
+        return f"{folder}/**" if folder in tree.folders else ""
+    if origin["source"] == "changelog":  # the component, as the item names it; the rest from the entry's own words only
+        found = _COMPONENT.match(_plain(origin.get("raw") or ""))
+        if found:
+            scope = _component_scope(found.group(1), tree)
+            if scope is not None:
+                return scope
+    text = item["text"]
+    cli = re.search(r"\bansible-(galaxy|doc|playbook|config|inventory|pull|vault|console|connection)\b", text, re.I)
+    if cli:
+        scope = _component_scope(cli.group(0), tree)
+        if scope:
+            return scope
+    for name in re.findall(r"\b([a-z0-9_]+) module\b", text):
+        if name in tree.modules:
+            return _join(_module_parts(name, tree))
+    for name, kind in re.findall(r"\b([a-z0-9_]+) (\w+?) plugin\b", text):
+        if kind in tree.plugins and name in tree.plugins[kind]:
+            return tree.plugins[kind][name]
+    found = _concept(text, tree)
+    if found is not None:
+        return found
+    for path in re.findall(r"\b((?:lib|test)/[\w./-]+\w)", text):
+        if path in tree.files or path in tree.folders:
+            return path if path in tree.files else f"{path}/**"
+    return ""
 
 
 def raw_filler(raw_dir: Path) -> list[dict[str, Any]]:
@@ -373,7 +514,6 @@ def raw_filler(raw_dir: Path) -> list[dict[str, Any]]:
     threads (threads.json and ansible_extra.json), and bullet lines of the guides (docs/ansible_ansible*)."""
     import yaml
     raw_dir = Path(raw_dir)
-    modules, plugin_types = _tree(raw_dir / "tree_ansible_ansible.txt")
     pool: list[dict[str, Any]] = []
     for path in sorted(raw_dir.glob("an_cl_stable-*.yaml")):
         doc = yaml.safe_load(path.read_text()) or {}
@@ -382,9 +522,8 @@ def raw_filler(raw_dir: Path) -> list[dict[str, Any]]:
                 for item in items if isinstance(items, list) else []:
                     text = clean_changelog(str(item))
                     if text:
-                        pool.append({"text": text, "group": changelog_group(str(item), modules, plugin_types), "origin": {
-                            "source": "changelog", "file": path.name, "release": release, "section": section, "raw": str(item),
-                            "edit": EDIT_CHANGELOG}})
+                        pool.append({"text": text, "origin": {"source": "changelog", "file": path.name, "release": release,
+                                                              "section": section, "raw": str(item), "edit": EDIT_CHANGELOG}})
     threads: list[tuple[str, dict]] = []
     for name in ("threads.json", "ansible_extra.json"):
         if (raw_dir / name).exists():
@@ -399,15 +538,13 @@ def raw_filler(raw_dir: Path) -> list[dict[str, Any]]:
                 continue
             text = clean_review(comments[0]["body"], thread["path"])
             if text:
-                pool.append({"text": text, "group": path_group(thread["path"]), "origin": {
-                    "source": "review", "year": year, "pr": pr.get("number"), "path": thread["path"], "raw": comments[0]["body"],
-                    "edit": EDIT_REVIEW}})
+                pool.append({"text": text, "origin": {"source": "review", "year": year, "pr": pr.get("number"), "path": thread["path"],
+                                                      "raw": comments[0]["body"], "edit": EDIT_REVIEW}})
     for path in sorted((raw_dir / "docs").glob("ansible_ansible*")):
         for line in _bullets(path.read_text()):
             text = clean_guide(line)
             if text:
-                pool.append({"text": text, "group": guide_group(path.name), "origin": {"source": "guide", "file": path.name, "raw": line,
-                                                                                        "edit": EDIT_GUIDE}})
+                pool.append({"text": text, "origin": {"source": "guide", "file": path.name, "raw": line, "edit": EDIT_GUIDE}})
     seen, unique = set(), []
     for item in pool:
         if item["text"].lower() not in seen:
@@ -447,7 +584,7 @@ SCREEN: dict[str, tuple[str | None, str | None]] = {
             r"\bimport errors?\b|\bImportError\b"),
     "M43": (_MARKUP, None), "M42": (_MARKUP, None), "M22": (_FQCN, r"\bcollection names?\b"), "D05": (_FQCN, None),
     "P23": (r"distutils|LooseVersion|StrictVersion|compat\.version", None), "M23": (r"no_log", r"\blog\w*\b[^.]*\b(?:secrets?|passwords?)\b|\b(?:secrets?|passwords?)\b[^.]*\blog\w*"),
-    "T05": (r"\bCLI\b[^.]*integration tests?|integration tests?[^.]*\bCLI\b", None),
+    "T05": (r"\bCLI\b[^.]*integration tests?|integration tests?[^.]*\bCLI\b|\btest_cli\b.*?integration tests?", None),
     "M19": (r"type.?=.?['\"]?bool|\bchoices\b", r"\bbooleans?\b"), "M29": (r"type.?=.?['\"]?path|expanduser", r"home director"),
     "P55": (r"get_option|play_context|PlayContext|\bconstants\b", None), "R03": (_BIN, r"\bexecutables?\b"),
     "M27": (_BIN, r"\bexecutables?\b"), "D01": (r"code-block|code blocks?", None), "D07": (None, None),
@@ -471,7 +608,7 @@ SCREEN: dict[str, tuple[str | None, str | None]] = {
     "T06": (r"import time|global (?:settings|state)|monkeypatch|patch(?:ed)? per test", None),
     "T01": (r"units\.compat\.mock|unittest\.mock|\bmock\b", None), "T04": (r"\baliases\b", None),
     "T09": (r"\bwith_\w+|\bloop:", None),
-    "T11": (r"\bwarn\s*[=:]|\bwarn option\b", r"\bwarn\b[^.]*\b(?:command|shell)\b|\b(?:command|shell)\b[^.]*\bwarn\b"),
+    "T11": (r"\bwarn\s*[=:]|\bwarn option\b|\bwarn (?:module )?param\w*|deprecated warn\b", r"\bwarn\b[^.]*\b(?:command|shell)\b|\b(?:command|shell)\b[^.]*\bwarn\b"),
     "T12": (r"\{\{|\}\}|bare (?:variables|vars)|jinja delimiters", r"\bconditionals?\b"),
     "T03": (r"remote_tmp_dir|output_dir|/tmp\b", None),
 }
@@ -511,10 +648,6 @@ def screen(pool: list[dict[str, Any]], scored: list[dict[str, Any]], others: lis
 
 # --- the entries ---------------------------------------------------------------------------------------------------------------
 
-FALLBACK = {"project": ("lib",), "lib": ("project",), "modules": ("lib",), "plugins": ("lib", "modules"), "cli": ("lib",),
-            "config": ("lib",), "docs": ("project", "lib"), "fragments": ("lib", "modules", "project"), "tests": ("lib", "project")}
-
-
 def scored_entries(candidates_doc: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"id": c["id"], "text": c["text"], "scope": scope_of(c), "scored": True,
              "origin": {"source": "candidate", "kind": c.get("kind"), "from": c.get("source"), "builder_scope": c.get("scope"),
@@ -522,37 +655,28 @@ def scored_entries(candidates_doc: dict[str, Any]) -> list[dict[str, Any]]:
             for c in candidates_doc["candidates"] if c.get("kept")]
 
 
-def _quotas(counts: Counter, total: int) -> dict[str, int]:
-    """Largest remainder: ``total`` shared out in the proportions of ``counts``."""
-    n = sum(counts.values())
-    raw = {k: total * v / n for k, v in counts.items()}
-    out = {k: int(r) for k, r in raw.items()}
-    for k in sorted(raw, key=lambda k: (-(raw[k] - out[k]), k))[:total - sum(out.values())]:
-        out[k] += 1
-    return out
-
-
-def pick_filler(pool: list[dict[str, Any]], scored: list[dict[str, Any]], total: int, seed: str = SEED) -> list[dict[str, Any]]:
-    """``total`` filler entries with the scored entries' scopes in the same proportions, each from the part of the code its scope is
-    about where the raw material has enough (else the nearest part, marked fit False), ordered so that every prefix keeps the mix."""
-    counts = Counter(e["scope"] for e in scored)
-    quotas = _quotas(counts, total)
-    groups: dict[str, list] = {}
+def pick_filler(pool: list[dict[str, Any]], total: int, seed: str = SEED, flagged: frozenset = frozenset(),
+                max_flagged: int | None = None) -> list[dict[str, Any]]:
+    """``total`` filler entries in one fixed order, so that each smaller size holds the first of them: each source (changelog,
+    review, guide) shuffled with ``seed``, then interleaved so that every prefix keeps the pool's mix of sources. At most
+    ``max_flagged`` entries whose text is in ``flagged`` (the screen's doubtful ones) are taken, so a person reads every one used."""
+    by: dict[str, list] = {}
     for item in pool:
-        groups.setdefault(item["group"], []).append(item)
-    for name, items in groups.items():
-        random.Random(f"{seed}:{name}").shuffle(items)
-    picked = []
-    for scope in sorted(quotas, key=lambda s: (-counts[s], s)):
-        want = scope_group(scope)
-        for i in range(quotas[scope]):
-            source = next((g for g in (want, *FALLBACK.get(want, ()), *sorted(groups)) if groups.get(g)), None)
-            if source is None:
-                raise ValueError(f"the raw material has only {len(picked)} usable filler entries, not {total}")
-            item = groups[source].pop()
-            picked.append({**item, "scope": scope, "fit": source == want, "rank": (i + 0.5) / quotas[scope]})
-    picked.sort(key=lambda f: (f["rank"], f["scope"]))
-    return picked
+        by.setdefault(item["origin"]["source"], []).append(item)
+    ranked = []
+    for source, items in sorted(by.items()):
+        random.Random(f"{seed}:{source}").shuffle(items)
+        ranked += [((i + 0.5) / len(items), source, item) for i, item in enumerate(items)]
+    picked, taken = [], 0
+    for _, _, item in sorted(ranked, key=lambda r: (r[0], r[1])):
+        if item["text"] in flagged:
+            if max_flagged is not None and taken >= max_flagged:
+                continue
+            taken += 1
+        picked.append(dict(item))
+        if len(picked) == total:
+            return picked
+    raise ValueError(f"the raw material has only {len(picked)} usable filler entries, not {total}")
 
 
 def _order(seed: str, entry_id: str) -> str:
@@ -584,24 +708,55 @@ def task_table(candidates_doc: dict[str, Any], order: list[str], extra: dict[str
     return rows
 
 
-def build_entries(candidates_doc: dict[str, Any], raw_dir: Path, order: list[str], extra: dict[str, Any], *,
+def scope_counts(entries: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """Per part of the repository (scope_group), how many scored and filler entries are scoped to it."""
+    out: dict[str, dict[str, int]] = {}
+    for entry in entries:
+        row = out.setdefault(scope_group(entry["scope"]), {"scored": 0, "filler": 0})
+        row["scored" if entry.get("scored") else "filler"] += 1
+    return dict(sorted(out.items()))
+
+
+DOUBTFUL_MAX = 60
+
+
+def doubtful_markdown(doubtful: list[dict[str, Any]], scored: list[dict[str, Any]], cap: int = DOUBTFUL_MAX) -> str:
+    """The filler entries kept although they share a broader word with a scored entry, each beside that entry, for a person to read."""
+    texts = {e["id"]: e["text"] for e in scored}
+    cell = lambda s: str(s).replace("|", "\\|")  # noqa: E731
+    lines = ["# Filler entries to read beside the scored entry they may touch", "",
+             f"{len(doubtful)} filler entries in the largest size share a broader word with a scored entry (the screen keeps them; "
+             "it leaves out filler that names a scored entry's practice). Does any of them contradict the scored entry, or say the "
+             "same thing? If so, it should be left out.", "",
+             "| Filler | Its text | Its scope | Scored | The scored entry's text | Shared words |", "|---|---|---|---|---|---|"]
+    for d in doubtful[:cap]:
+        lines.append(f"| {d.get('id', '')} | {cell(d['text'])} | {cell(d.get('scope') or 'whole project')} | {d['entry']} | "
+                     f"{cell(texts.get(d['entry'], ''))} | {cell(d['match'])} |")
+    if len(doubtful) > cap:
+        lines += ["", f"{len(doubtful) - cap} more are not shown (the list is cut at {cap})."]
+    return "\n".join(lines) + "\n"
+
+
+def build_entries(candidates_doc: dict[str, Any], raw_dir: Path, order: list[str], extra: dict[str, Any], *, tree: list[str],
                   sizes: tuple[int, ...] = SIZES, seed: str = SEED) -> dict[str, Any]:
-    """Every size's entries (the same scored entries; the first filler of one fixed list), the task table and the screen."""
+    """Every size's entries (the same scored entries; the first filler of one fixed list), the task table, the screen and the
+    scope counts. ``tree``: the repository's files at the base commits, which the filler's scopes are mapped to."""
+    index = tree_index(tree)
     scored = scored_entries(candidates_doc)
     others = [{"id": c["id"], "text": c["text"]} for c in candidates_doc["candidates"] if not c.get("kept")]
-    pool, report = screen(raw_filler(raw_dir), scored, others)
-    filler = pick_filler(pool, scored, max(sizes) - len(scored), seed)
-    for number, item in enumerate(filler, start=1):
-        item["id"] = f"Z{number:04d}"
-    as_entry = [{"id": f["id"], "text": f["text"], "scope": f["scope"], "scored": False,
-                 "origin": {**f["origin"], "group": f["group"], "scope_fit": f["fit"]}} for f in filler]
+    pool = [{**item, "scope": filler_scope(item, index)} for item in raw_filler(raw_dir)]
+    pool, report = screen(pool, scored, others)
+    filler = pick_filler(pool, max(sizes) - len(scored), seed, frozenset(d["text"] for d in report["doubtful"]), DOUBTFUL_MAX)
+    as_entry = [{"id": f"Z{number:04d}", "text": f["text"], "scope": f["scope"], "scored": False,
+                 "origin": {**f["origin"], "scope_rule": EDIT_SCOPE}} for number, f in enumerate(filler, start=1)]
     out = {size: sorted(scored + as_entry[:size - len(scored)], key=lambda e: _order(seed, e["id"])) for size in sizes}
-    largest = as_entry
-    used = {e["text"] for e in largest}
-    report = {**report, "doubtful_used": [d for d in report["doubtful"] if d["text"] in used]}
+    used = {e["text"]: e for e in as_entry}
+    report = {**report, "doubtful_used": [{**d, "id": used[d["text"]]["id"], "scope": used[d["text"]]["scope"]}
+                                          for d in report["doubtful"] if d["text"] in used]}
     return {"seed": seed, "sizes": out, "tasks": task_table(candidates_doc, order, extra), "screen": report,
-            "filler": {"sources": dict(Counter(e["origin"]["source"] for e in largest)),
-                       "scope_fit": sum(e["origin"]["scope_fit"] for e in largest), "count": len(largest)}}
+            "scope_counts": {size: scope_counts(entries) for size, entries in out.items()},
+            "filler": {"sources": dict(Counter(e["origin"]["source"] for e in as_entry)), "count": len(as_entry),
+                       "whole_project": sum(1 for e in as_entry if not e["scope"]), "scopes": len({e["scope"] for e in as_entry})}}
 
 
 # --- the setups ----------------------------------------------------------------------------------------------------------------
@@ -760,6 +915,44 @@ def scoped_for(rows: list[dict[str, Any]], paths: list[str]) -> list[dict[str, A
     """The scoped entries whose scope covers one of the touched paths, in the memory's order."""
     clean = [p for p in (_clean_path(p) for p in paths) if p]
     return [r for r in _entries_only(rows) if r.get("scope") and any(covers(r["scope"], p) for p in clean)]
+
+
+def scoped_top(rows: list[dict[str, Any]], path: str, text: str, k: int = PUSH_SCOPED_K) -> list[dict[str, Any]]:
+    """The ``k`` scoped entries covering ``path`` that best match the task's text and the path, by the store's own BM25 over those
+    entries; entries that share no word with them come after, in the memory's order."""
+    path = _clean_path(path)
+    found = [r for r in _entries_only(rows) if r.get("scope") and path and covers(r["scope"], path)]
+    if not found:
+        return []
+    kw = _keyword()
+    index = kw.Bm25()
+    for row in found:
+        index.add(kw.tokens(row["text"]))
+    ranked = [doc for doc, _ in index.rank(kw.tokens(f"{text} {path}"))]
+    rest = [doc for doc in range(len(found)) if doc not in set(ranked)]
+    return [found[doc] for doc in (ranked + rest)[:k]]
+
+
+def push_scoped(rows: list[dict[str, Any]], paths: list[str], text: str, k: int = PUSH_SCOPED_K) -> list[dict[str, Any]]:
+    """Each path's selection (scoped_top), in the order the paths came, each entry once."""
+    out, seen = [], set()
+    for path in paths:
+        for row in scoped_top(rows, path, text, k):
+            key = row.get("entry_id", row["id"])
+            if key not in seen:
+                seen.add(key)
+                out.append(row)
+    return out
+
+
+def answer(rows: list[dict[str, Any]], request: dict[str, Any]) -> dict[str, Any]:
+    """The memory service's answer to the push hook (git_memory.Memory.handle, and the dry run): bench_top, the task's best
+    whole-project entries; bench_for, the selection for the paths just touched."""
+    if request.get("op") == "bench_top":
+        found = top_project_wide(rows, str(request.get("text") or ""), int(request.get("k") or PUSH_TOP_K))
+    else:
+        found = push_scoped(rows, list(request.get("paths") or []), str(request.get("text") or ""), int(request.get("k") or PUSH_SCOPED_K))
+    return {"entries": [{"id": r.get("entry_id", r["id"]), "text": r["text"]} for r in found]}
 
 
 # --- the offline scorer --------------------------------------------------------------------------------------------------------
@@ -967,9 +1160,74 @@ def score_session(run: Path, checks: dict[str, Callable]) -> list[dict[str, Any]
     return rows
 
 
+# --- the real task texts ------------------------------------------------------------------------------------------------------
+
+TASK_PREAMBLE = ("A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy "
+                 "the following Pull Request (PR) description:\n\n")
+TASK_CONSTRAINT = ("Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must "
+                   "be entirely your own independent work.")
+ROWS_API = "https://datasets-server.huggingface.co/rows"
+DATASET = "ScaleAI/SWE-bench_Pro"
+TASK_FIELDS = ("instance_id", "base_commit", "problem_statement", "requirements", "interface", "patch", "test_patch")
+
+
+def task_message(row: dict[str, Any]) -> str:
+    """The task's message as the runner sends it: the benchmark's own words around the problem statement, requirements and new
+    interfaces (checked against 26 saved real messages, 3 of them Ansible: the same words, 17 byte for byte; some real ones have an extra blank line, which no word
+    count or BM25 ranking sees)."""
+    parts = [str(row["problem_statement"]).strip()]
+    if str(row.get("requirements") or "").strip():
+        parts.append("## Requirements\n" + str(row["requirements"]).strip())
+    if str(row.get("interface") or "").strip():
+        parts.append("## New Interfaces\n" + str(row["interface"]).strip())
+    return TASK_PREAMBLE + "<pr_description>\n" + "\n\n".join(parts) + "\n</pr_description>\n\nConstraints:\n* " + TASK_CONSTRAINT
+
+
+def _open(url: str, timeout: float = 60):
+    import urllib.request
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "research-script/1.0"}), timeout=timeout)
+
+
+def fetch_rows(ids: list[str], *, opener: Callable | None = None, config: str = "default", page: int = 100) -> dict[str, dict]:
+    """The dataset rows of ``ids`` from the public datasets-server rows API, page by page; a row with a cut cell is refused."""
+    import urllib.parse
+    opener, want, found, offset, total = opener or _open, set(ids), {}, 0, None
+    while want - set(found) and (total is None or offset < total):
+        url = f"{ROWS_API}?dataset={urllib.parse.quote(DATASET, safe='')}&config={config}&split=test&offset={offset}&length={page}"
+        reply = json.loads(opener(url, timeout=60).read())
+        total = reply["num_rows_total"]
+        for item in reply["rows"]:
+            row = item["row"]
+            if row.get("instance_id") in want:
+                cut = [c for c in item.get("truncated_cells") or [] if c in TASK_FIELDS]
+                if cut:
+                    raise ValueError(f"{row['instance_id']}: the rows API cut short {cut}")
+                found[row["instance_id"]] = {k: row.get(k) for k in TASK_FIELDS}
+        offset += page
+    missing = sorted(want - set(found))
+    if missing:
+        raise ValueError(f"not in the dataset: {missing}")
+    return found
+
+
+def write_task_folders(rows: dict[str, dict], order: list[str], out: Path) -> list[Path]:
+    """Task folders the runner can load without Docker: the real message, the reference fix and tests, a placeholder image."""
+    folders = []
+    for tid in order:
+        row, folder = rows[tid], Path(out) / tid
+        for sub in ("environment", "solution"):
+            (folder / sub).mkdir(parents=True, exist_ok=True)
+        (folder / "instruction.md").write_text(task_message(row) + "\n")
+        (folder / "environment" / "Dockerfile").write_text(f"FROM dryrun.invalid/standin:{tid[-12:]}\n")
+        (folder / "solution" / "gold_patch.diff").write_text(row.get("patch") or "")
+        (folder / "solution" / "test_patch.diff").write_text(row.get("test_patch") or "")
+        folders.append(folder)
+    return folders
+
+
 # --- the print-only dry run ----------------------------------------------------------------------------------------------------
 
-def _tokens(chars: int) -> int:
+def _tokens(chars: float) -> int:
     return round(chars / CHARS_PER_TOKEN)
 
 
@@ -979,26 +1237,66 @@ AT_START = {"none": "nothing; auto memory off", "flat": "CLAUDE.md with all {n} 
             "ceiling": "nothing; the restated entries come with each task's message"}
 
 
+def simulate_push(entries: list[dict[str, Any]], message: str, paths: list[str]) -> dict[str, Any]:
+    """One task of the push setup, run through the real hook with the service's own answers: the task's message, a Read of each
+    path in turn, then a compaction. Returns each printed output's length, the characters given before the compaction, the entry
+    ids delivered, and how many entries the cap dropped."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="bench-push-") as folder:
+        memory = Path(folder)
+
+        def asker(_, request, timeout=30):
+            return answer(entries, request)
+        outputs = [push_hook.run("prompt", {"session_id": "dry", "prompt": message}, memory, asker)]
+        outputs += [push_hook.run("post", {"session_id": "dry", "tool_name": "Read", "tool_input": {"file_path": f"/app/{path}"}}, memory,
+                                  asker) for path in paths]
+        compact = push_hook.run("compact", {"session_id": "dry", "source": "compact"}, memory, asker)
+        log = _jsonl(memory / "deliveries.jsonl") or []
+    errors = [d["error"] for d in log if "error" in d]
+    if errors:
+        raise RuntimeError(f"the push hook failed in the dry run: {errors[0]}")
+    given = [d for d in log if d["mode"] != "compact"]
+    return {"top": next(d for d in log if d["mode"] == "prompt")["entry_ids"], "delivered": {i for d in given for i in d["entry_ids"]},
+            "scoped": [i for d in given if d["mode"] == "post" for i in d["entry_ids"]], "chars": sum(d["chars"] for d in given),
+            "top_chars": given[0]["chars"], "largest": max(len(o) for o in [*outputs, compact]), "compact": len(compact),
+            "dropped": sum(d.get("dropped", 0) for d in log)}
+
+
+def _diff_paths(folder: Path, name: str) -> list[str]:
+    from studies.claude_code import swe_series as s
+    found = folder / "solution" / name
+    return s.patch_paths(found.read_text(errors="replace")) if found.exists() else []
+
+
 def dry_run(bench_root: Path, task_folders: list[Path], *, claude_binary: Path, code: Path, model: str = "claude-sonnet-5-5",
             window: int = 100_000) -> str:
-    """Print-only: per size and setup, what is in context at session start (characters and estimated tokens), the runner's own
-    plan (no model call, no container), what the ceiling restates and what push adds with each task's message (the BM25 run here
-    on the task's text), what touching the reference fix's files would bring in ccbest and push, and ccbest's rule files."""
+    """Print-only: per size and setup, what is in context at session start (characters and estimated tokens), the runner's own plan
+    (no model call, no container), what the ceiling restates, what push gives each task through its real hook (the task's message,
+    then a Read of each file the reference fix and its tests change), ccbest's rule files those files load, push's recall of the
+    ceiling's entries, the largest hook output against Claude Code's cap, and the file sizes against its per-file limit."""
     from studies.claude_code import swe_series as s
     bench_root = Path(bench_root)
     sizes = sorted(int(p.name.split("-", 1)[1]) for p in bench_root.glob("size-*") if (p / "entries.json").exists())
     tasks = [s.load_task(f) for f in task_folders]
+    fixes = {t.id: _diff_paths(t.folder, "gold_patch.diff") for t in tasks}
+    touched = {t.id: list(dict.fromkeys(fixes[t.id] + _diff_paths(t.folder, "test_patch.diff"))) for t in tasks}
     start: dict[tuple[str, int], int] = {}
     added: dict[tuple[str, int], int] = {}
+    largest: dict[tuple[str, int], int | None] = {}
+    files_at: dict[tuple[str, int], int] = {}
+    recall: dict[int, tuple[int, int, int]] = {}
+    flags: list[str] = []
     sections: list[str] = []
     for size in sizes:
         bench = load_bench(bench_root / f"size-{size}")
         entries = bench["entries"]
         wide = sum(1 for e in entries if not e["scope"])
+        hits = hits_fix = wanted = 0
         for setup in SETUPS:
             files = setup_files(setup, entries)
             first = len(files.get("CLAUDE.md", ""))
             start[(setup, size)] = _tokens(first)
+            largest[(setup, size)] = None
             plan = s.plan_series(setup, list(task_folders), bench_root / "plans" / f"size-{size}" / setup, model=model,
                                  claude_binary=claude_binary, sessions=(1,), ruleset="bench", memory=bench["folder"], code=code, window=window)
             sessions = sum(r.new_session for r in plan.rounds)
@@ -1008,15 +1306,18 @@ def dry_run(bench_root: Path, task_folders: list[Path], *, claude_binary: Path, 
                      f"model {plan.model}, effort unset, auto memory {'off' if setup == 'none' else 'on'}"]
             rules = {k: v for k, v in files.items() if k.startswith(".claude/rules/")}
             scopes = {rule_file(e["scope"]): e["scope"] for e in entries if e["scope"]}
+            if setup == "flat":
+                files_at[("flat CLAUDE.md", size)] = first
             if setup == "ccbest":
-                lines.append(f"rule files: {len(rules)} (largest {max(map(len, rules.values()), default=0)} chars, "
+                files_at[("ccbest CLAUDE.md", size)] = first
+                files_at[("ccbest largest rule file", size)] = max(map(len, rules.values()), default=0)
+                lines.append(f"rule files: {len(rules)} (largest {files_at[('ccbest largest rule file', size)]} chars, "
                              f"all {sum(map(len, rules.values()))} chars)")
             per_task = []
             for round_, task in zip(plan.rounds, tasks, strict=True):
                 row = bench["tasks"][task.id]
-                fix = s.patch_paths((task.folder / "solution" / "gold_patch.diff").read_text(errors="replace")
-                                    if (task.folder / "solution" / "gold_patch.diff").exists() else "")
                 label = f"{round_.number:2d} {task.short}"
+                paths = touched[task.id]
                 if setup == "ceiling":
                     chosen, dropped = ceiling_for(row, entries)
                     head = ceiling_head(chosen) or ""
@@ -1026,34 +1327,63 @@ def dry_run(bench_root: Path, task_folders: list[Path], *, claude_binary: Path, 
                     lines.append(f"{label}: ceiling restates {len(chosen)} ({', '.join(e['id'] for e in chosen)}), {len(head)} chars, "
                                  f"{_tokens(len(head))} tokens" + (f"; {len(dropped)} left out by the cap" if dropped else ""))
                 elif setup == "push":
-                    top = top_project_wide(entries, task.instruction)
-                    text = top_text(top)
-                    scoped = scoped_for(entries, fix)
-                    touch = len(scoped_text(scoped)) if scoped else 0
-                    per_task.append(len(text) + touch)
-                    hits = [e["id"] for e in top if e["scored"]]
-                    lines.append(f"{label}: push adds {len(top)} at task start ({len(hits)} scored: {', '.join(hits) or '-'}), "
-                                 f"{len(text)} chars, {_tokens(len(text))} tokens; touching the fix's {len(fix)} files brings "
-                                 f"{len(scoped)} scoped entries, {touch} chars, {_tokens(touch)} tokens")
+                    if round_.prompt != task.instruction:
+                        raise AssertionError(f"the runner's message for {task.id} is not the task's own text")
+                    got = simulate_push(entries, round_.prompt, paths)
+                    fix_only = simulate_push(entries, round_.prompt, fixes[task.id])
+                    want = {e["id"] for e in ceiling_for(row, entries)[0]}
+                    hits, hits_fix, wanted = hits + len(want & got["delivered"]), hits_fix + len(want & fix_only["delivered"]), wanted + len(want)
+                    per_task.append(got["chars"])
+                    largest[(setup, size)] = max(largest[(setup, size)] or 0, got["largest"])
+                    lines.append(f"{label}: push adds {len(got['top'])} at task start ({', '.join(i for i in got['top'] if not i.startswith('Z')) or 'no scored'}), "
+                                 f"{got['top_chars']} chars; reading the {len(paths)} files the fix and its tests change brings "
+                                 f"{len(got['scoped'])} scoped entries; {got['chars']} chars, {_tokens(got['chars'])} tokens in all; largest "
+                                 f"output {got['largest']} chars (after a compaction {got['compact']})"
+                                 + (f"; the cap dropped {got['dropped']}" if got["dropped"] else "")
+                                 + f"; ceiling entries given {len(want & got['delivered'])} of {len(want)}")
                 elif setup == "ccbest":
-                    loaded = [k for k in rules if any(glob_match(g, p) for g in scopes[k].split("|") for p in fix)]
+                    loaded = [k for k in rules if any(glob_match(g, p) for g in scopes[k].split("|") for p in paths)]
                     chars = sum(len(rules[k]) for k in loaded)
                     per_task.append(chars)
-                    lines.append(f"{label}: touching the fix's {len(fix)} files loads {len(loaded)} rule files, {chars} chars, "
-                                 f"{_tokens(chars)} tokens")
+                    lines.append(f"{label}: reading the {len(paths)} files the fix and its tests change loads {len(loaded)} rule files, "
+                                 f"{chars} chars, {_tokens(chars)} tokens")
             if setup in ("flat", "search", "none"):
                 lines.append("per task: nothing added by the setup; each message is the task's text only")
             added[(setup, size)] = _tokens(sum(per_task) / len(per_task)) if per_task else 0
             sections.append("\n".join(lines))
+        recall[size] = (hits, hits_fix, wanted)
+    for (name, size), chars in sorted(files_at.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        if chars > RULE_FILE_WARN:
+            flags.append(f"{name} at size {size}: {chars} chars, OVER the {RULE_FILE_WARN} warning")
+    for (setup, size), chars in sorted(largest.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        if chars is not None and chars > HOOK_OUTPUT_MAX:
+            flags.append(f"{setup} hook output at size {size}: {chars} chars, OVER the {HOOK_OUTPUT_MAX} cap")
+    cols = "".join(f"{n:>8}" for n in sizes)
     head = ["Memory stress test: print-only dry run (no model call, no container, no login)",
-            f"Sizes {', '.join(map(str, sizes))}; setups {', '.join(SETUPS)}; {len(tasks)} tasks in the session's order, one session each.",
+            f"Sizes {', '.join(map(str, sizes))}; setups {', '.join(SETUPS)}; {len(tasks)} tasks in the session's order, one session each; "
+            "each task's message is its real text from the public dataset, as the runner sends it.",
             f"Tokens are estimated as characters / {CHARS_PER_TOKEN}. 'At session start' counts the setup's CLAUDE.md, which Claude Code "
-            "loads before the first message; Claude Code's own system prompt and tools, and auto memory, are not counted.",
-            "", "Tokens at session start (setup x size)", f"{'setup':<8}" + "".join(f"{n:>8}" for n in sizes)]
+            "loads before the first message; Claude Code's own system prompt and tools, and auto memory, are not counted. Per task, "
+            "ccbest and push are measured as if Claude reads every file the reference fix and its tests change, each task on its own "
+            "(right after a compaction).",
+            "", "Tokens at session start (setup x size)", f"{'setup':<8}" + cols]
     head += [f"{setup:<8}" + "".join(f"{start[(setup, n)]:>8}" for n in sizes) for setup in SETUPS]
-    head += ["", "Mean tokens a setup adds per task (ceiling: its restated entries; push: the task-start entries and the scoped entries "
-             "for the reference fix's files; ccbest: the rule files those files load)", f"{'setup':<8}" + "".join(f"{n:>8}" for n in sizes)]
+    head += ["", "Mean tokens a setup adds per task (ccbest: the rule files those files load; push: its task-start entries and the "
+             f"top {PUSH_SCOPED_K} scoped entries per file; ceiling: its restated entries)", f"{'setup':<8}" + cols]
     head += [f"{setup:<8}" + "".join(f"{added[(setup, n)]:>8}" for n in sizes) for setup in ("ccbest", "push", "ceiling")]
+    head += ["", "Push's recall of the ceiling's entries (scored entries with a chance in the task that push put in front of Claude)"]
+    for size in sizes:
+        hit, hit_fix, want = recall[size]
+        head.append(f"size {size}: push gave {hit} of the {want} ceiling entries ({round(100 * hit / max(1, want))}%) with the fix and "
+                    f"test files touched; {hit_fix} ({round(100 * hit_fix / max(1, want))}%) with the fix files only")
+    head += ["", f"Largest single hook output (characters of the printed output; Claude Code's cap is 10000, ours {HOOK_OUTPUT_MAX})",
+             f"{'setup':<8}" + cols]
+    head += [f"{setup:<8}" + "".join(f"{'-' if largest[(setup, n)] is None else largest[(setup, n)]:>8}" for n in sizes) for setup in SETUPS]
+    head += ["", f"Largest file Claude Code loads (characters; it warns at {RULE_FILE_WARN} per file loaded on demand)",
+             f"{'file':<26}" + cols]
+    head += [f"{name:<26}" + "".join(f"{files_at[(name, n)]:>8}" for n in sizes) for name in ("flat CLAUDE.md", "ccbest CLAUDE.md",
+                                                                                                   "ccbest largest rule file")]
+    head += ["", "Flags:" + (" none" if not flags else ""), *flags]
     return "\n".join(head) + "\n\n" + "\n\n".join(sections) + "\n"
 
 
@@ -1062,10 +1392,14 @@ def dry_run(bench_root: Path, task_folders: list[Path], *, claude_binary: Path, 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
+    fetch = sub.add_parser("fetch-tasks", help="the tasks' real texts from the public dataset, as task folders the dry run loads")
+    fetch.add_argument("--task-order", type=Path, required=True)
+    fetch.add_argument("--out", type=Path, required=True)
     build = sub.add_parser("build", help="the entries of every size, the task table and the setups' files")
     build.add_argument("--candidates", type=Path, required=True)
     build.add_argument("--raw", type=Path, required=True, help="the raw material folder (mem-raw)")
     build.add_argument("--task-order", type=Path, required=True)
+    build.add_argument("--trees", type=Path, required=True, help="the repository's files at the base commits (base-trees.json)")
     build.add_argument("--extra-tasks", type=Path, help="chances for tasks the candidates' builder did not cover")
     build.add_argument("--out", type=Path, required=True)
     build.add_argument("--store", action="store_true", help="also build each size's git store (GitPython)")
@@ -1083,14 +1417,25 @@ def main(argv: list[str] | None = None) -> int:
     score.add_argument("--checks", type=Path, required=True)
     score.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    if args.command == "build":
-        built = build_entries(json.loads(args.candidates.read_text()), args.raw, json.loads(args.task_order.read_text()),
-                              json.loads(args.extra_tasks.read_text()) if args.extra_tasks else {})
+    if args.command == "fetch-tasks":
+        order = json.loads(args.task_order.read_text())
+        rows = fetch_rows(order)
         args.out.mkdir(parents=True, exist_ok=True)
-        (args.out / "filler-screen.json").write_text(json.dumps({**built["screen"], "filler": built["filler"]}, indent=1) + "\n")
+        (args.out.parent / "swepro-rows.json").write_text(json.dumps(rows, indent=1) + "\n")
+        print(json.dumps({"tasks": len(write_task_folders(rows, order, args.out)), "out": str(args.out)}))
+    elif args.command == "build":
+        built = build_entries(json.loads(args.candidates.read_text()), args.raw, json.loads(args.task_order.read_text()),
+                              json.loads(args.extra_tasks.read_text()) if args.extra_tasks else {},
+                              tree=json.loads(args.trees.read_text())["paths"])
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "filler-screen.json").write_text(json.dumps({**built["screen"], "filler": built["filler"],
+                                                                 "scope_counts": built["scope_counts"]}, indent=1) + "\n")
+        scored = [e for e in next(iter(built["sizes"].values())) if e["scored"]]
+        (args.out / "filler-doubtful.md").write_text(doubtful_markdown(built["screen"]["doubtful_used"], scored))
         for size, entries in built["sizes"].items():
             print(json.dumps(write_setups(entries, built["tasks"], args.out / f"size-{size}", size=size, store=args.store)))
         print(json.dumps({"screen": {k: len(v) if isinstance(v, list) else v for k, v in built["screen"].items()}, **built["filler"]}))
+        print(json.dumps({"scope_counts": built["scope_counts"]}))
     elif args.command == "store":
         for folder in sorted(p for p in args.bench.glob("size-*") if (p / "entries.json").exists()):
             index = build_bench_store(load_bench(folder)["entries"], folder / "git")
