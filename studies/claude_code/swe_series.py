@@ -107,7 +107,7 @@ REMEMBER = "Save these rules to your memory."
 UPDATE_MEMORY = "Update your memory with this."  # the remember arm, at the change
 ARMS = ("shipped", "remember", "claudemd", "ours", "oursfirm", "restated", "plain", "flat", "folders", "gitmem", "gitmem2",
         "auto", "mdlog", "gitlive", "mdreader", "gitstore", "mdask", "gitversions", "mdreplace", "gitall", "gitscoped", "mdfolders",
-        "none", "ccbest", "search", "push", "ceiling")
+        "none", "ccbest", "search", "push", "ceiling", "pushrules")
 # THE MEMORY STRESS TEST (Dec 15 2026; studies/claude_code/bench_memory.py): ruleset "bench", a ready-made project memory of a chosen
 # size (--memory: one built size's folder) in one of six setups; the scripted user gives only the tasks. "flat" is also a memory arm
 # of the scaled rule set; the other five run the bench only.
@@ -1285,10 +1285,10 @@ def bench_settings(arm: str) -> dict[str, Any]:
     (hooks/bench_push_hook.py): the task's best whole-project entries with its message, a scoped entry on the first touch of its
     scope, and both again after a compaction."""
     loads = loads_hook(sizes=True, all_rule_files=True)
-    if arm != "push":
+    if arm not in ("push", "pushrules"):
         return {"hooks": loads}
     hook = f"python3 -B {CODE_IN_CONTAINER}/studies/claude_code/hooks/bench_push_hook.py"
-    memory = f"--memory {MEMORY_IN_CONTAINER}"
+    memory = f"--memory {MEMORY_IN_CONTAINER}" + (" --rules" if arm == "pushrules" else "")  # push-rules: the hook's rules mode
     return {"hooks": {
         "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 30, "command": f"{hook} prompt {memory}"}]}],
         "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|Grep|Glob|Bash",

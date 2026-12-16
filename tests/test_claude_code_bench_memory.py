@@ -863,7 +863,7 @@ def test_each_bench_setup_mounts_logs_and_only_the_store_setups_get_the_memory_a
         plan = _bplan(tmp_path, arm, bench)
         mounts = " ".join(_mounts(s.start_argv(plan, plan.rounds[0], "x")))
         argv = s.claude_argv(plan, "x", budget_usd=3, resume=None)
-        store = arm in ("search", "push")
+        store = arm in b.STORE_SETUPS
         assert s.LOADS_IN_CONTAINER in mounts and "/cc/hooks:ro" in mounts and "/cc/secret" not in mounts
         assert (":/cc/memory" in mounts) == store and ("/cc/code:ro" in mounts) == store
         assert argv[argv.index("--settings") + 1] == s.HOOKS_IN_CONTAINER and argv.count("--settings") == 1
@@ -996,3 +996,261 @@ def test_screen_drops_filler_that_restates_a_scored_entry_found_by_reading_the_d
     assert [i for i, _ in screen_hits("command/shell: removed deprecated warn module param.", ["T11"])] == ["T11"]
     assert [i for i, _ in screen_hits("test_cli.py: For this case we would prefer an integration test instead.", ["T05"])] == ["T05"]
     assert screen_hits("winrm: ensured kinit is run with the same PATH as the Ansible process.", ["T11", "T05"]) == []
+
+
+# --- rules apart from history (Dec 16): rule sentences from the guides, a kind on every entry, a set share of rules ------------
+
+RST = """Module best practices
+=====================
+
+Use the ``fail_json`` method to report errors. This is fine.
+
+.. code-block:: python
+
+    module.fail_json(msg="Do not use this line")
+
+Modules should return a ``changed`` key, and they should never print to stdout.
+
+* Keep each option name short and plain.
+
+.. note:: Always document every option in the module.
+
++------+------------------------------+
+| a    | You must not read tables     |
++------+------------------------------+
+
+This should be ignored since it starts with a pointer.
+See the guide below, which you must read first.
+"""
+
+
+def test_rule_sentences_come_from_a_guides_paragraphs_bullets_and_notes_but_not_its_code_or_tables():
+    got = b.rst_rule_sentences(RST)
+    assert got == ["Use the fail_json method to report errors.",
+                   "Modules should return a changed key, and they should never print to stdout.",
+                   "Keep each option name short and plain.", "Always document every option in the module."]
+
+
+@pytest.fixture
+def raw_rules(raw):
+    """The stand-in raw material plus the rule sources: guide pages kept whole (docs-rules) and more review threads."""
+    (raw / "docs-rules").mkdir()
+    (raw / "docs-rules" / "dev_guide_style.rst").write_text(
+        "Style\n=====\n\nWrite every module option name in lower case with underscores.\n\n"
+        "Never hard-wrap a YAML string inside a module's EXAMPLES block.\n\nKeep each docstring to one line where you can.\n\n"
+        "You should always run a test for every change, but you can skip it for docs.\n")
+    more = {"2023": [{"number": 9, "reviewThreads": {"nodes": [
+        {"path": "lib/ansible/modules/apt.py", "comments": {"nodes": [
+            {"body": "please sort the option names alphabetically in the argument spec", "author": {"login": "a"}}]}},
+        {"path": "lib/ansible/modules/dnf.py", "comments": {"nodes": [
+            {"body": "nice catch, this looks good to me now", "author": {"login": "a"}}]}}]}}]}
+    (raw / "ansible_reviews_more.json").write_text(json.dumps(more))
+    return raw
+
+
+LABELS = {
+    "Write every module option name in lower case with underscores.": {"rule": True, "conflict": None},
+    "Never hard-wrap a YAML string inside a module's EXAMPLES block.": {"rule": True, "conflict": None},
+    "Keep each docstring to one line where you can.": {"rule": False, "conflict": None},
+    "You should always run a test for every change, but you can skip it for docs.": {"rule": True, "conflict": "V01"},
+    "apt.py: sort the option names alphabetically in the argument spec.": {"rule": True, "conflict": None},
+    "Every integration target runs on its own without other targets first.": {"rule": True, "conflict": None},
+    "intro.rst: this paragraph should say the inventory comes first.": {"rule": False, "conflict": None},
+}
+
+
+def _build_rules(candidates, raw, labels=LABELS, share=0.5, sizes=(6, 12, 20)):
+    return b.build_entries(candidates, raw, ["T1", "T0", "T2"], {"T2": {"version": "2.8", "entries": {
+        "V01": {"valid": True, "gold": True}, "P18": {"valid": False, "gold": None}, "F05": {"valid": True, "gold": None},
+        "M19": {"valid": True, "gold": False}}}}, tree=TREE, sizes=sizes, labels=labels, rule_share=share, rule_sources=True)
+
+
+def test_every_entry_carries_its_kind_and_scored_entries_and_changelog_items_have_fixed_kinds(candidates, raw):
+    for entry in _build(candidates, raw)["sizes"][20]:
+        assert entry["origin"]["kind"] in ("rule", "history"), entry
+        if entry["scored"]:
+            assert entry["origin"]["kind"] == "rule"
+        elif entry["origin"]["source"] == "changelog":
+            assert entry["origin"]["kind"] == "history"
+
+
+def test_rule_candidates_list_guide_lines_and_instructing_review_comments_that_pass_the_screen(candidates, raw_rules):
+    texts = [c["text"] for c in b.rule_candidates(candidates, raw_rules)]
+    assert "Write every module option name in lower case with underscores." in texts
+    assert "apt.py: sort the option names alphabetically in the argument spec." in texts
+    assert "Every integration target runs on its own without other targets first." in texts
+    assert not any("looks good" in t for t in texts)  # a review remark that instructs nothing is not a candidate
+    assert not any(t.startswith(("templating", "uri")) for t in texts)  # changelog items are history, never candidates
+    assert len(texts) == len(set(texts))
+
+
+def test_with_labels_a_line_is_a_rule_only_when_labelled_so_and_a_line_that_restates_a_scored_entry_is_left_out(candidates, raw_rules):
+    built = _build_rules(candidates, raw_rules, sizes=(6, 8, 12))
+    filler = [e for e in built["sizes"][12] if not e["scored"]]
+    by_text = {e["text"]: e for e in filler}
+    assert not any("skip it for docs" in t for t in by_text)  # conflict with V01: left out and listed
+    assert any(d["why"] == "label" and d["entry"] == "V01" for d in built["screen"]["dropped"])
+    assert "Keep each docstring to one line where you can." not in by_text  # a guide line that is not a rule is left out
+    for text, entry in by_text.items():
+        if entry["origin"]["source"] == "changelog":
+            assert entry["origin"]["kind"] == "history"
+        else:
+            assert entry["origin"]["kind"] == ("rule" if LABELS.get(text, {}).get("rule") else "history"), text
+    rules = [e for e in filler if e["origin"]["kind"] == "rule"]
+    assert {e["text"] for e in rules} == {t for t, lab in LABELS.items() if lab["rule"] and not lab["conflict"]}
+
+
+def test_a_rule_share_holds_in_every_prefix_so_each_size_has_the_same_mix():
+    pool = ([{"text": f"rule {i}.", "origin": {"source": "guide" if i % 2 else "review", "kind": "rule"}} for i in range(40)]
+            + [{"text": f"note {i}.", "origin": {"source": "changelog", "kind": "history"}} for i in range(60)])
+    picked = b.pick_filler(pool, 60, rule_share=0.4)
+    assert picked == b.pick_filler(pool, 60, rule_share=0.4)
+    for n in range(1, 61):
+        rules = sum(1 for f in picked[:n] if f["origin"]["kind"] == "rule")
+        assert abs(rules - n * 0.4) <= 1, n
+    assert b.pick_filler(pool, 20, rule_share=0.4) == picked[:20]  # a smaller size holds the first entries of a larger one
+    with pytest.raises(ValueError, match="rule"):
+        b.pick_filler(pool, 90, rule_share=0.5)  # 45 rules wanted, 40 in the pool
+
+
+def test_the_rule_build_keeps_the_share_in_every_size_and_reports_it(candidates, raw_rules):
+    built = _build_rules(candidates, raw_rules, sizes=(6, 8, 10))
+    for size, entries in built["sizes"].items():
+        filler = [e for e in entries if not e["scored"]]
+        rules = sum(1 for e in filler if e["origin"]["kind"] == "rule")
+        assert abs(rules - len(filler) * 0.5) <= 1, size
+        assert built["filler"]["kinds"][size] == {"rule": rules, "history": len(filler) - rules}
+
+
+# --- push-rules (Dec 16): every rule in front of Claude, history chosen by the store -------------------------------------------
+
+KINDED = [
+    {"id": "V01", "text": "Every behaviour change comes with a unit or integration test.", "scope": "", "scored": True, "origin": {"kind": "rule"}},
+    {"id": "R001", "text": "Write option names in lower case with underscores.", "scope": "", "scored": False, "origin": {"kind": "rule"}},
+    {"id": "H001", "text": "ansible: dropped support for Python 3.8 on the controller.", "scope": "", "scored": False,
+     "origin": {"kind": "history"}},
+    {"id": "H002", "text": "controller: fixed the Python interpreter discovery on remote hosts.", "scope": "", "scored": False,
+     "origin": {"kind": "history"}},
+    {"id": "P18", "text": "Convert text with to_text, to_bytes or to_native.", "scope": "lib/ansible/**/*.py", "scored": True,
+     "origin": {"kind": "rule"}},
+    {"id": "R002", "text": "apt.py: sort the option names in the argument spec.", "scope": "lib/ansible/modules/**/apt.py", "scored": False,
+     "origin": {"kind": "rule"}},
+    {"id": "H003", "text": "apt: fixed the cache refresh before installs.", "scope": "lib/ansible/modules/**/apt.py", "scored": False,
+     "origin": {"kind": "history"}},
+    {"id": "H004", "text": "apt: the cache is now refreshed once per play.", "scope": "lib/ansible/modules/**/apt.py", "scored": False,
+     "origin": {"kind": "history"}},
+    {"id": "F05", "text": "Fragment entries start with the component, then ' - '.", "scope": "changelogs/fragments/**", "scored": True,
+     "origin": {"kind": "rule"}},
+]
+
+
+def test_an_entrys_kind_comes_from_its_origin_else_scored_entries_are_rules_and_filler_history():
+    assert [b.entry_kind(e) for e in KINDED] == ["rule", "rule", "history", "history", "rule", "rule", "history", "history", "rule"]
+    assert [b.entry_kind(e) for e in ENTRIES] == ["rule", "history", "rule", "history", "rule", "rule"]
+    assert b.entry_kind({"entry_kind": "rule", "scored": False}) == "rule"  # a store index row
+
+
+def test_push_rules_keeps_every_project_wide_rule_in_claude_md_and_nothing_else():
+    assert "pushrules" in b.SETUPS and "pushrules" in b.FILE_SETUPS and "pushrules" in b.STORE_SETUPS
+    files = b.setup_files("pushrules", KINDED)
+    assert list(files) == ["CLAUDE.md"] and files["CLAUDE.md"] == b.flat_markdown([KINDED[0], KINDED[1]])
+    assert not any(e["text"] in files["CLAUDE.md"] for e in KINDED[2:])
+    assert b.manifest(KINDED)["pushrules"] == {"CLAUDE.md": ["V01", "R001"]}
+
+
+def test_the_service_gives_push_rules_history_with_the_task_and_every_rule_for_a_touched_path():
+    top = b.answer(KINDED, {"op": "bench_top", "text": "Python controller interpreter", "kind": "history"})["entries"]
+    assert top and {e["id"] for e in top} <= {"H001", "H002"}
+    assert {e["id"] for e in b.answer(KINDED, {"op": "bench_top", "text": "Python controller option names"})["entries"]} >= {"H001", "R001"}
+    many = KINDED + [{"id": f"R1{i:02d}", "text": f"modules rule number {i}.", "scope": "lib/ansible/modules/**/*.py", "scored": False,
+                      "origin": {"kind": "rule"}} for i in range(20)]
+    got = [e["id"] for e in b.answer(many, {"op": "bench_for", "paths": ["lib/ansible/modules/apt.py"], "text": "apt cache", "k": 1,
+                                            "rules": True})["entries"]]
+    assert set(got) == {"P18", "R002", *(f"R1{i:02d}" for i in range(20)), "H003"} or set(got) == {"P18", "R002", *(f"R1{i:02d}" for i in range(20)), "H004"}
+    assert len(got) == 23 and len(set(got)) == 23  # every rule for the path, and the one best history note (k=1)
+    plain = [e["id"] for e in b.answer(many, {"op": "bench_for", "paths": ["lib/ansible/modules/apt.py"], "text": "apt cache", "k": 1})["entries"]]
+    assert len(plain) == 1  # push itself is unchanged: its top k of every kind
+
+
+def _rules_asker(rows):
+    def asker(_, request, timeout=30):
+        return b.answer(rows, request)
+    return asker
+
+
+def test_the_push_rules_hook_gives_history_with_the_task_and_every_rule_on_a_paths_first_touch(tmp_path):
+    from studies.claude_code.hooks import bench_push_hook as h
+    ask = _rules_asker(KINDED)
+    first = _context(h.run("prompt", {"session_id": "s", "prompt": "Python controller interpreter"}, tmp_path, ask, rules=True))
+    assert first.startswith(h.PUSH_RULES_HEADER) and (KINDED[2]["text"] in first or KINDED[3]["text"] in first)
+    assert KINDED[1]["text"] not in first and h.PUSH_POINTER in first  # the rules are in CLAUDE.md, not here
+    edit = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "sed -n 1,9p lib/ansible/modules/apt.py"}}
+    scoped = _context(h.run("post", edit, tmp_path, ask, rules=True))
+    assert all(e["text"] in scoped for e in (KINDED[4], KINDED[5])) and scoped.startswith(h.SCOPED_HEADER)
+    log = _deliveries(tmp_path)
+    assert log[0]["entry_ids"] and set(log[0]["entry_ids"]) <= {"H001", "H002"} and {"P18", "R002"} <= set(log[1]["entry_ids"])
+    assert h.run("post", edit, tmp_path, ask, rules=True) == ""
+
+
+def test_push_rules_never_drops_a_rule_over_the_cap_it_hands_the_rest_over_on_the_next_tool_calls(tmp_path):
+    from studies.claude_code.hooks import bench_push_hook as h
+    rows = KINDED + [{"id": f"L{i:03d}", "text": f"library rule {i}: " + "word " * 40, "scope": "lib/ansible/**/*.py", "scored": False,
+                      "origin": {"kind": "rule"}} for i in range(120)]
+    ask = _rules_asker(rows)
+    h.run("prompt", {"session_id": "s", "prompt": "fix apt"}, tmp_path, ask, rules=True)
+    read = {"session_id": "s", "tool_name": "Read", "tool_input": {"file_path": "/app/lib/ansible/modules/apt.py"}}
+    outs = [h.run("post", read, tmp_path, ask, rules=True)]
+    other = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    while outs[-1]:
+        outs.append(h.run("post", other, tmp_path, ask, rules=True))
+        assert len(outs) < 20
+    assert all(len(o) <= b.HOOK_OUTPUT_MAX for o in outs) and len([o for o in outs if o]) >= 3
+    given = [i for d in _deliveries(tmp_path) if d["mode"] == "post" for i in d["entry_ids"]]
+    wanted = {e["id"] for e in rows if e["scope"] and b.entry_kind(e) == "rule" and b.covers(e["scope"], "lib/ansible/modules/apt.py")}
+    assert wanted <= set(given) and len(given) == len(set(given))
+    assert any(d.get("owed") for d in _deliveries(tmp_path))
+    again = h.run("compact", {"session_id": "s", "source": "compact"}, tmp_path, ask, rules=True)
+    assert again and len(again) <= b.HOOK_OUTPUT_MAX  # after a compaction: the first part now, the rest owed again
+    after = [h.run("post", other, tmp_path, ask, rules=True) for _ in range(12)]
+    regiven = [i for d in _deliveries(tmp_path) if d["mode"] in ("compact", "post") for i in d["entry_ids"]][len(given):]
+    assert wanted <= set(regiven) and after[-1] == ""
+
+
+def test_the_push_rules_setup_runs_the_push_hooks_in_their_rules_mode():
+    hooks = s.bench_settings("pushrules")["hooks"]
+    commands = [hooks[k][0]["hooks"][0]["command"] for k in ("UserPromptSubmit", "PostToolUse", "SessionStart")]
+    assert all("bench_push_hook.py" in c and c.endswith("--rules") for c in commands)
+    assert not any("--rules" in s.bench_settings("push")["hooks"][k][0]["hooks"][0]["command"]
+                   for k in ("UserPromptSubmit", "PostToolUse", "SessionStart"))
+
+
+def test_push_rules_counts_claude_md_loads_and_deliveries_as_in_context(tmp_path):
+    loads = [{"time": 1100.5, "file_path": "/app/CLAUDE.md", "load_reason": "session_start"}]
+    deliveries = [{"time": 1150.0, "mode": "post", "entry_ids": ["F05"]}]
+    run, checks = _session(tmp_path, "pushrules", loads=loads, deliveries=deliveries)
+    got = _by(b.score_session(run, b.load_checks(checks)))
+    assert got[("round_01", "V01")][1] == "yes" and got[("round_02", "V01")][1] == "yes"  # V01 is a project-wide rule: CLAUDE.md
+    assert got[("round_01", "F05")][1] == "yes" and got[("round_01", "M19")][1] == "no"
+
+
+def test_the_memory_service_answers_push_rules_from_the_kinds_in_its_index():
+    from studies.claude_code import git_memory
+    import threading
+    memory = object.__new__(git_memory.Memory)
+    memory.index = [{"id": n, "entry_id": e["id"], "kind": "entry", "entry_kind": b.entry_kind(e), "scope": e["scope"], "text": e["text"]}
+                    for n, e in enumerate(KINDED)]
+    memory.lock, memory.log = threading.Lock(), Path("/dev/null")
+    top = memory.handle({"op": "bench_top", "text": "Python controller option names", "kind": "history"})["entries"]
+    assert top and {e["id"] for e in top} <= {"H001", "H002"}
+    got = memory.handle({"op": "bench_for", "paths": ["lib/ansible/modules/apt.py"], "text": "x", "k": 1, "rules": True})["entries"]
+    assert {"P18", "R002"} <= {e["id"] for e in got} and len(got) == 3
+
+
+def test_screen_drops_filler_that_sends_tests_to_a_collections_folders_or_waives_the_changelog():
+    """Found by reading the rule build's doubtful list (Dec 16): collection test folders (tests/unit/...) are not ansible-core's
+    (test/units/...), where V01's check looks; a line saying no changelog is needed narrows F01."""
+    assert [i for i, _ in b.screen_hits("You must place unit tests in the appropriate tests/unit/plugins/ directory.", ["V01"])] == ["V01"]
+    assert [i for i, _ in b.screen_hits("Put new targets under tests/integration/targets/ in the collection.", ["V01"])] == ["V01"]
+    assert [i for i, _ in b.screen_hits("x.yaml: No changelog needed for unit test changes.", ["F01"])] == ["F01"]
+    assert b.screen_hits("Unit tests should also verify when a function raises or handles exceptions.", ["V01", "F01"]) == []
+    assert b.screen_hits("test/units/module_utils: fixed a flaky test.", ["V01"]) == []

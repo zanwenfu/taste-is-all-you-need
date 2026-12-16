@@ -14,6 +14,9 @@ rest, so only the size changes. Each scored entry has a check on the task's patc
               that path that best match the task's text and the path; after a compaction the same selection again; every hook
               output under HOOK_OUTPUT_MAX characters; the search tools too
     ceiling   before each task's message, the scored entries that have a chance in that task, restated (at most CEILING_MAX)
+    pushrules (Dec 16) every rule in front of Claude, history chosen: CLAUDE.md holds every whole-project rule; the push hook in its
+              rules mode adds the PUSH_TOP_K whole-project history entries that best match each task, and on the first touch of a
+              path every rule scoped to it and its PUSH_SCOPED_K best history entries; rules over the cap are owed, not dropped
 
 An entry is {"id", "text", "scope", "scored", "origin"}. Its scope is "" (the whole project) or one or more Claude Code globs
 joined by "|" (lib/ansible/modules/**/*.py, changelogs/fragments/**). A scored entry keeps the id, text and scope of its candidate
@@ -64,9 +67,9 @@ from studies.claude_code.hooks.bench_push_hook import (  # noqa: F401
 
 SIZES = (80, 300, 1000)
 SEED = "bench-dec15"
-SETUPS = ("none", "flat", "ccbest", "search", "push", "ceiling")
-FILE_SETUPS = ("flat", "ccbest", "search")  # their files are in the project before task 1
-STORE_SETUPS = ("search", "push")  # served by the git store
+SETUPS = ("none", "flat", "ccbest", "search", "push", "ceiling", "pushrules")
+FILE_SETUPS = ("flat", "ccbest", "search", "pushrules")  # their files are in the project before task 1
+STORE_SETUPS = ("search", "push", "pushrules")  # served by the git store
 RULE_FILE_WARN = 40_000  # Claude Code cuts an instruction file loaded on demand when it is over a per-file limit (warns at 40,000)
 CEILING_MAX = 25  # the most entries the ceiling restates before one task (the pilot's tasks need 4 to 20)
 CHARS_PER_TOKEN = 2.76  # the estimate used to turn characters into tokens
@@ -323,6 +326,84 @@ def _bullets(rst: str) -> list[str]:
     return [" ".join(m.group(1).split()) for m in re.finditer(r"^[*-] (.+(?:\n {2,}\S.*)*)", rst, re.M)]
 
 
+# --- rules apart from history (Dec 16): the filler can hold a set share of real rules -----------------------------------------
+# The Ansible pilot's filler was 80% changelog history while every scored entry is a rule, so a store that keeps rules apart from
+# history found every scored entry with no effort. The rule build adds the rules the guides state in their paragraphs (docs-rules:
+# whole guide pages at one ansible-documentation commit) and more review threads (ansible_reviews_more.json); two labellers say
+# which lines are rules and which restate or contradict a scored entry (rule-labels.json), and the filler takes a set share of rules.
+
+EDIT_GUIDE_SENTENCE = "markup removed; one sentence of a guide's paragraph, bullet or note that instructs"
+_INSTRUCTS = re.compile(r"\b(?:must|should|shall|do not|don't|never|always|avoid|prefer|required|recommended|make sure|ensure)\b", re.I)
+_IMPERATIVE = re.compile(
+    r"^(?:Use|Do not|Don't|Never|Always|Avoid|Prefer|Make sure|Ensure|Include|Add|Keep|Write|Put|Place|Document|Return|Raise|Call|"
+    r"Check|Limit|Name|Mark|Specify|Provide|Define|Remove|Store|Validate|Import|Pass|Separate|Wrap|Capitalize|Spell|Explain|"
+    r"Describe|Fail|Declare|Register|Leave|Treat|Handle|Respect|Update|Split|Group|Sort|Choose|Mention|Consider)\b")
+_POINTER = re.compile(r"^(?:This|These|That|Those|They|It|Its|Here|There|We|Our|In this|For example|For instance|Also|However|"
+                      r"Otherwise|Then|Next|Now|See|Note)\b|\b(?:following|below|above|this (?:guide|page|section|document))\b", re.I)
+_REVIEW_INSTRUCTS = re.compile(r"\b(?:must|should|shall|do not|don't|never|always|avoid|prefer|required|recommended|make sure|"
+                               r"ensure|please|instead)\b", re.I)
+
+
+def _rst_paragraphs(rst: str) -> list[str]:
+    """A guide page's running text, one string per paragraph, bullet or note; code blocks, other directives, tables and heading
+    underlines are left out."""
+    out: list[str] = []
+    buf: list[str] = []
+    skip: int | None = None  # the indent of a block being skipped
+
+    def flush() -> None:
+        if buf:
+            out.append(" ".join(buf))
+            buf.clear()
+
+    for line in rst.split("\n"):
+        text = line.rstrip()
+        indent = len(text) - len(text.lstrip())
+        if skip is not None:
+            if not text or indent > skip:
+                continue
+            skip = None
+        bare = text.strip()
+        if bare.startswith(".."):
+            flush()
+            note = re.match(r"\.\.\s+(?:note|warning|tip|important|caution)::\s*(.*)$", bare)
+            if note:
+                if note.group(1):
+                    buf.append(note.group(1))
+                continue
+            skip = indent
+            continue
+        if bare.endswith("::"):
+            buf.append(bare[:-1])
+            flush()
+            skip = indent
+            continue
+        if not bare or re.match(r"^[=\-~^\"*+#`]{3,}$", bare) or bare.startswith(("|", "+-", "+=")):
+            flush()
+            continue
+        if re.match(r"^(?:[*-]|\d+\.|#\.)\s", bare):
+            flush()
+            bare = re.sub(r"^(?:[*-]|\d+\.|#\.)\s+", "", bare)
+        buf.append(bare)
+    flush()
+    return out
+
+
+def rst_rule_sentences(rst: str) -> list[str]:
+    """The sentences of a guide page that instruct (a modal such as must or should, or an imperative opening), cleaned to one short
+    sentence; sentences that point elsewhere (This, See, the following) are left out because they cannot stand alone."""
+    out: list[str] = []
+    for paragraph in _rst_paragraphs(rst):
+        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z(])", _plain(paragraph)):
+            sentence = sentence.strip()
+            if not sentence or _POINTER.search(sentence) or not (_INSTRUCTS.search(sentence) or _IMPERATIVE.match(sentence)):
+                continue
+            text = _finish(sentence[:1].upper() + sentence[1:])
+            if text and ":ref:" not in text and text.count('"') % 2 == 0 and text not in out:
+                out.append(text)
+    return out
+
+
 # --- filler: the scope its own words point to --------------------------------------------------------------------------------
 
 def _parents(path: str) -> list[str]:
@@ -509,9 +590,10 @@ def filler_scope(item: dict[str, Any], tree: Tree) -> str:
     return ""
 
 
-def raw_filler(raw_dir: Path) -> list[dict[str, Any]]:
+def raw_filler(raw_dir: Path, rule_sources: bool = False) -> list[dict[str, Any]]:
     """Every usable filler entry in the raw material, once each: changelog items (an_cl_stable-*.yaml), the first comment of review
-    threads (threads.json and ansible_extra.json), and bullet lines of the guides (docs/ansible_ansible*)."""
+    threads (threads.json and ansible_extra.json), and bullet lines of the guides (docs/ansible_ansible*). With ``rule_sources``
+    also the instructing sentences of whole guide pages (docs-rules/*.rst) and more review threads (ansible_reviews_more.json)."""
     import yaml
     raw_dir = Path(raw_dir)
     pool: list[dict[str, Any]] = []
@@ -525,7 +607,7 @@ def raw_filler(raw_dir: Path) -> list[dict[str, Any]]:
                         pool.append({"text": text, "origin": {"source": "changelog", "file": path.name, "release": release,
                                                               "section": section, "raw": str(item), "edit": EDIT_CHANGELOG}})
     threads: list[tuple[str, dict]] = []
-    for name in ("threads.json", "ansible_extra.json"):
+    for name in ("threads.json", "ansible_extra.json", *(("ansible_reviews_more.json",) if rule_sources else ())):
         if (raw_dir / name).exists():
             doc = json.loads((raw_dir / name).read_text())
             years = doc.get("ansible/ansible", {}) if name == "threads.json" else doc
@@ -545,6 +627,10 @@ def raw_filler(raw_dir: Path) -> list[dict[str, Any]]:
             text = clean_guide(line)
             if text:
                 pool.append({"text": text, "origin": {"source": "guide", "file": path.name, "raw": line, "edit": EDIT_GUIDE}})
+    if rule_sources:
+        for path in sorted((raw_dir / "docs-rules").glob("*.rst")):
+            for text in rst_rule_sentences(path.read_text()):
+                pool.append({"text": text, "origin": {"source": "guide", "file": path.name, "raw": text, "edit": EDIT_GUIDE_SENTENCE}})
     seen, unique = set(), []
     for item in pool:
         if item["text"].lower() not in seen:
@@ -565,9 +651,11 @@ _CHECK = r"check_mode|check mode|supports_check_mode"
 _SETTING = r"\bconfig(?:uration)? (?:settings?|options?|entr(?:y|ies))\b"
 # entry id: (words that name its practice: the filler entry is left out; broader words: kept, and listed as doubtful)
 SCREEN: dict[str, tuple[str | None, str | None]] = {
-    "V01": (r"\bwithout (?:a |any )?tests?\b|\btests? (?:are|is) not (?:needed|required)|\bno (?:unit |integration )?tests?\b",
+    "V01": (r"\bwithout (?:a |any )?tests?\b|\btests? (?:are|is) not (?:needed|required)|\bno (?:unit |integration )?tests?\b"
+            r"|(?<![\w/])tests/(?:unit|integration|sanity)\b",  # a collection's test folders, not ansible-core's (Dec 16)
             r"\b(?:unit|integration) tests?\b"),
-    "F01": (_FRAG, r"\bchangelog\b|\brelease notes?\b"), "F03": (_FRAG, r"\bchangelog\b"), "F04": (_FRAG, r"\bchangelog\b"),
+    "F01": (_FRAG + r"|\bno changelog\b|\bchangelog (?:entr(?:y|ies) )?(?:is |are )?not (?:needed|required)",
+            r"\bchangelog\b|\brelease notes?\b"), "F03": (_FRAG, r"\bchangelog\b"), "F04": (_FRAG, r"\bchangelog\b"),
     "F05": (_FRAG, r"\bchangelog\b"), "F12": (_FRAG, r"\bchangelog\b"),
     "F11": (_FRAG + r"|double backticks?|single backticks?|restructuredtext", r"\bbackticks?\b"),
     "F09": (_FRAG + r"|removed_features", None),
@@ -649,17 +737,16 @@ def screen(pool: list[dict[str, Any]], scored: list[dict[str, Any]], others: lis
 # --- the entries ---------------------------------------------------------------------------------------------------------------
 
 def scored_entries(candidates_doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """The kept candidates as entries; every one is a rule (origin kind), and the candidate's own kind (guide, review, ...) is
+    kept as builder_kind."""
     return [{"id": c["id"], "text": c["text"], "scope": scope_of(c), "scored": True,
-             "origin": {"source": "candidate", "kind": c.get("kind"), "from": c.get("source"), "builder_scope": c.get("scope"),
-                        "globs": c.get("globs")}}
+             "origin": {"source": "candidate", "kind": "rule", "builder_kind": c.get("kind"), "from": c.get("source"),
+                        "builder_scope": c.get("scope"), "globs": c.get("globs")}}
             for c in candidates_doc["candidates"] if c.get("kept")]
 
 
-def pick_filler(pool: list[dict[str, Any]], total: int, seed: str = SEED, flagged: frozenset = frozenset(),
-                max_flagged: int | None = None) -> list[dict[str, Any]]:
-    """``total`` filler entries in one fixed order, so that each smaller size holds the first of them: each source (changelog,
-    review, guide) shuffled with ``seed``, then interleaved so that every prefix keeps the pool's mix of sources. At most
-    ``max_flagged`` entries whose text is in ``flagged`` (the screen's doubtful ones) are taken, so a person reads every one used."""
+def _interleaved(pool: list[dict[str, Any]], seed: str) -> list[dict[str, Any]]:
+    """Each source shuffled with ``seed``, then interleaved so that every prefix keeps the pool's mix of sources."""
     by: dict[str, list] = {}
     for item in pool:
         by.setdefault(item["origin"]["source"], []).append(item)
@@ -667,16 +754,88 @@ def pick_filler(pool: list[dict[str, Any]], total: int, seed: str = SEED, flagge
     for source, items in sorted(by.items()):
         random.Random(f"{seed}:{source}").shuffle(items)
         ranked += [((i + 0.5) / len(items), source, item) for i, item in enumerate(items)]
-    picked, taken = [], 0
-    for _, _, item in sorted(ranked, key=lambda r: (r[0], r[1])):
+    return [item for _, _, item in sorted(ranked, key=lambda r: (r[0], r[1]))]
+
+
+def pick_filler(pool: list[dict[str, Any]], total: int, seed: str = SEED, flagged: frozenset = frozenset(),
+                max_flagged: int | None = None, rule_share: float | None = None) -> list[dict[str, Any]]:
+    """``total`` filler entries in one fixed order, so that each smaller size holds the first of them: each source (changelog,
+    review, guide) shuffled with ``seed``, then interleaved so that every prefix keeps the pool's mix of sources. At most
+    ``max_flagged`` entries whose text is in ``flagged`` (the screen's doubtful ones) are taken, so a person reads every one used.
+    With ``rule_share``, the first n entries hold round(n * rule_share) rules (origin kind "rule") for every n, the rest history."""
+    taken = 0
+
+    def usable(item: dict[str, Any]) -> bool:
+        nonlocal taken
         if item["text"] in flagged:
             if max_flagged is not None and taken >= max_flagged:
-                continue
+                return False
             taken += 1
+        return True
+
+    if rule_share is None:
+        picked = []
+        for item in _interleaved(pool, seed):
+            if usable(item):
+                picked.append(dict(item))
+                if len(picked) == total:
+                    return picked
+        raise ValueError(f"the raw material has only {len(picked)} usable filler entries, not {total}")
+    streams = {kind: iter(_interleaved([i for i in pool if i["origin"].get("kind") == kind], seed)) for kind in ("rule", "history")}
+    picked, count = [], {"rule": 0, "history": 0}
+    while len(picked) < total:
+        k = len(picked)
+        kind = "rule" if int((k + 1) * rule_share + 0.5) > int(k * rule_share + 0.5) else "history"
+        item = next((i for i in streams[kind] if usable(i)), None)
+        if item is None:
+            raise ValueError(f"the raw material has only {count[kind]} usable {kind} entries for a rule share of {rule_share} "
+                             f"in {total} filler entries")
         picked.append(dict(item))
-        if len(picked) == total:
-            return picked
-    raise ValueError(f"the raw material has only {len(picked)} usable filler entries, not {total}")
+        count[kind] += 1
+    return picked
+
+
+def assign_kinds(pool: list[dict[str, Any]], labels: dict[str, dict] | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Every filler entry's kind, rule or history. Changelog items are history. Without labels a guide line is a rule and a review
+    comment history. With labels (rule-labels.json, keyed by the entry's text) a guide line or review comment is a rule only when
+    labelled so; a review comment that is not is history (a remark on one change); a guide line that is not, or has no label, is
+    left out; any line labelled as restating or contradicting a scored entry is left out and listed."""
+    kept, dropped = [], []
+    for item in pool:
+        source = item["origin"]["source"]
+        if source == "changelog":
+            kind = "history"
+        elif labels is None:
+            kind = "rule" if source == "guide" else "history"
+        else:
+            label = labels.get(item["text"]) or {}
+            if label.get("conflict"):
+                dropped.append({"text": item["text"], "entry": label["conflict"], "why": "label", "match": "labelled", "source": source})
+                continue
+            if label.get("rule"):
+                kind = "rule"
+            elif source == "review":
+                kind = "history"
+            else:
+                dropped.append({"text": item["text"], "entry": None, "why": "not a rule" if label else "no label", "match": "",
+                                "source": source})
+                continue
+        kept.append({**item, "origin": {**item["origin"], "kind": kind}})
+    return kept, dropped
+
+
+def rule_candidates(candidates_doc: dict[str, Any], raw_dir: Path) -> list[dict[str, Any]]:
+    """The lines two labellers read for the rule build: every guide line and every review comment that instructs (a modal, please,
+    instead), after the screen; changelog items are history and are not read."""
+    scored = scored_entries(candidates_doc)
+    others = [{"id": c["id"], "text": c["text"]} for c in candidates_doc["candidates"] if not c.get("kept")]
+    pool, _ = screen(raw_filler(raw_dir, rule_sources=True), scored, others)
+    out = []
+    for item in pool:
+        origin = item["origin"]
+        if origin["source"] == "guide" or (origin["source"] == "review" and _REVIEW_INSTRUCTS.search(str(origin.get("raw") or ""))):
+            out.append({"text": item["text"], "source": origin["source"], "where": origin.get("file") or origin.get("path")})
+    return out
 
 
 def _order(seed: str, entry_id: str) -> str:
@@ -738,15 +897,21 @@ def doubtful_markdown(doubtful: list[dict[str, Any]], scored: list[dict[str, Any
 
 
 def build_entries(candidates_doc: dict[str, Any], raw_dir: Path, order: list[str], extra: dict[str, Any], *, tree: list[str],
-                  sizes: tuple[int, ...] = SIZES, seed: str = SEED) -> dict[str, Any]:
+                  sizes: tuple[int, ...] = SIZES, seed: str = SEED, labels: dict[str, dict] | None = None,
+                  rule_share: float | None = None, rule_sources: bool = False) -> dict[str, Any]:
     """Every size's entries (the same scored entries; the first filler of one fixed list), the task table, the screen and the
-    scope counts. ``tree``: the repository's files at the base commits, which the filler's scopes are mapped to."""
+    scope counts. ``tree``: the repository's files at the base commits, which the filler's scopes are mapped to. The rule build
+    (``rule_sources``, ``labels``, ``rule_share``) adds the rule sources, takes each line's kind from the labels and keeps the
+    share of rules in the filler of every size."""
     index = tree_index(tree)
     scored = scored_entries(candidates_doc)
     others = [{"id": c["id"], "text": c["text"]} for c in candidates_doc["candidates"] if not c.get("kept")]
-    pool = [{**item, "scope": filler_scope(item, index)} for item in raw_filler(raw_dir)]
+    pool = [{**item, "scope": filler_scope(item, index)} for item in raw_filler(raw_dir, rule_sources=rule_sources)]
     pool, report = screen(pool, scored, others)
-    filler = pick_filler(pool, max(sizes) - len(scored), seed, frozenset(d["text"] for d in report["doubtful"]), DOUBTFUL_MAX)
+    pool, left_out = assign_kinds(pool, labels)
+    report = {**report, "kept": len(pool), "dropped": report["dropped"] + left_out}
+    filler = pick_filler(pool, max(sizes) - len(scored), seed, frozenset(d["text"] for d in report["doubtful"]), DOUBTFUL_MAX,
+                         rule_share=rule_share)
     as_entry = [{"id": f"Z{number:04d}", "text": f["text"], "scope": f["scope"], "scored": False,
                  "origin": {**f["origin"], "scope_rule": EDIT_SCOPE}} for number, f in enumerate(filler, start=1)]
     out = {size: sorted(scored + as_entry[:size - len(scored)], key=lambda e: _order(seed, e["id"])) for size in sizes}
@@ -756,7 +921,10 @@ def build_entries(candidates_doc: dict[str, Any], raw_dir: Path, order: list[str
     return {"seed": seed, "sizes": out, "tasks": task_table(candidates_doc, order, extra), "screen": report,
             "scope_counts": {size: scope_counts(entries) for size, entries in out.items()},
             "filler": {"sources": dict(Counter(e["origin"]["source"] for e in as_entry)), "count": len(as_entry),
-                       "whole_project": sum(1 for e in as_entry if not e["scope"]), "scopes": len({e["scope"] for e in as_entry})}}
+                       "whole_project": sum(1 for e in as_entry if not e["scope"]), "scopes": len({e["scope"] for e in as_entry}),
+                       "kinds": {size: {kind: sum(1 for e in entries if not e["scored"] and e["origin"]["kind"] == kind)
+                                        for kind in ("rule", "history")} for size, entries in out.items()},
+                       "rule_share": rule_share}}
 
 
 # --- the setups ----------------------------------------------------------------------------------------------------------------
@@ -794,6 +962,13 @@ def ccbest_files(entries: list[dict[str, Any]]) -> dict[str, str]:
     return files
 
 
+def entry_kind(entry: dict[str, Any]) -> str:
+    """An entry's kind, rule or history: its origin's (the rule build), a store index row's entry_kind, else a scored entry is a
+    rule and filler is history."""
+    kind = entry.get("entry_kind") or (entry.get("origin") or {}).get("kind")
+    return kind if kind in ("rule", "history") else ("rule" if entry.get("scored") else "history")
+
+
 def setup_files(setup: str, entries: list[dict[str, Any]]) -> dict[str, str]:
     """The files a setup places in the project before task 1 (relative paths); none, push and ceiling place none."""
     if setup == "flat":
@@ -802,9 +977,15 @@ def setup_files(setup: str, entries: list[dict[str, Any]]) -> dict[str, str]:
         return ccbest_files(entries)
     if setup == "search":
         return {"CLAUDE.md": POINTER.format(n=len(entries)) + "\n"}
+    if setup == "pushrules":
+        return {"CLAUDE.md": flat_markdown(_wide_rules(entries))}
     if setup in ("none", "push", "ceiling"):
         return {}
     raise ValueError(f"unknown setup {setup!r}; the setups are {', '.join(SETUPS)}")
+
+
+def _wide_rules(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [e for e in entries if not e["scope"] and entry_kind(e) == "rule"]
 
 
 def manifest(entries: list[dict[str, Any]]) -> dict[str, dict[str, list[str]]]:
@@ -816,6 +997,8 @@ def manifest(entries: list[dict[str, Any]]) -> dict[str, dict[str, list[str]]]:
             out[setup] = {"CLAUDE.md": [e["id"] for e in entries]}
         elif setup == "ccbest":
             out[setup] = {name: [e["id"] for e in entries if (rule_file(e["scope"]) if e["scope"] else "CLAUDE.md") == name] for name in files}
+        elif setup == "pushrules":
+            out[setup] = {"CLAUDE.md": [e["id"] for e in _wide_rules(entries)]}
         else:
             out[setup] = {name: [] for name in files}
     return out
@@ -837,8 +1020,8 @@ def build_bench_store(entries: list[dict[str, Any]], folder: Path) -> list[dict[
             branch.write(rel, entry["text"] + "\n")
             words = ("whole project",) if not entry["scope"] else ("scoped", *entry["scope"].split("|"))
             state = branch.checkpoint("project memory: entry", header=CommitHeader(what=entry["text"][:200], keywords=words))
-            index.append({"id": number, "entry_id": entry["id"], "kind": "entry", "scope": entry["scope"], "file": "", "tests": "",
-                          "text": entry["text"], "path": rel, "state": state.id})
+            index.append({"id": number, "entry_id": entry["id"], "kind": "entry", "entry_kind": entry_kind(entry), "scope": entry["scope"],
+                          "file": "", "tests": "", "text": entry["text"], "path": rel, "state": state.id})
     finally:
         store.close()
     (folder / "index.json").write_text(json.dumps(index) + "\n")
@@ -898,10 +1081,10 @@ def _entries_only(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [r for r in rows if r.get("kind", "entry") == "entry"]
 
 
-def top_project_wide(rows: list[dict[str, Any]], text: str, k: int = PUSH_TOP_K) -> list[dict[str, Any]]:
+def top_project_wide(rows: list[dict[str, Any]], text: str, k: int = PUSH_TOP_K, kind: str | None = None) -> list[dict[str, Any]]:
     """The ``k`` whole-project entries that best match ``text``, by the store's own BM25 (tokens, Porter stems, k1 1.5, b 0.75)
-    over the whole-project entries' texts; only entries that share a word with the text are ranked."""
-    wide = [r for r in _entries_only(rows) if not r.get("scope")]
+    over the whole-project entries' texts; only entries that share a word with the text are ranked. ``kind``: of that kind only."""
+    wide = [r for r in _entries_only(rows) if not r.get("scope") and (kind is None or entry_kind(r) == kind)]
     if not wide or not str(text).strip():
         return []
     kw = _keyword()
@@ -917,11 +1100,14 @@ def scoped_for(rows: list[dict[str, Any]], paths: list[str]) -> list[dict[str, A
     return [r for r in _entries_only(rows) if r.get("scope") and any(covers(r["scope"], p) for p in clean)]
 
 
-def scoped_top(rows: list[dict[str, Any]], path: str, text: str, k: int = PUSH_SCOPED_K) -> list[dict[str, Any]]:
+def scoped_top(rows: list[dict[str, Any]], path: str, text: str, k: int | None = PUSH_SCOPED_K,
+               kind: str | None = None) -> list[dict[str, Any]]:
     """The ``k`` scoped entries covering ``path`` that best match the task's text and the path, by the store's own BM25 over those
-    entries; entries that share no word with them come after, in the memory's order."""
+    entries; entries that share no word with them come after, in the memory's order. ``k`` None: all of them; ``kind``: of that
+    kind only."""
     path = _clean_path(path)
-    found = [r for r in _entries_only(rows) if r.get("scope") and path and covers(r["scope"], path)]
+    found = [r for r in _entries_only(rows) if r.get("scope") and path and covers(r["scope"], path)
+             and (kind is None or entry_kind(r) == kind)]
     if not found:
         return []
     kw = _keyword()
@@ -931,6 +1117,19 @@ def scoped_top(rows: list[dict[str, Any]], path: str, text: str, k: int = PUSH_S
     ranked = [doc for doc, _ in index.rank(kw.tokens(f"{text} {path}"))]
     rest = [doc for doc in range(len(found)) if doc not in set(ranked)]
     return [found[doc] for doc in (ranked + rest)[:k]]
+
+
+def push_rules_scoped(rows: list[dict[str, Any]], paths: list[str], text: str, k: int = PUSH_SCOPED_K) -> list[dict[str, Any]]:
+    """The push-rules selection for the paths just touched: per path, every rule scoped to it (best matches first) and its ``k``
+    best history entries; in the order the paths came, each entry once."""
+    out, seen = [], set()
+    for path in paths:
+        for row in scoped_top(rows, path, text, None, "rule") + scoped_top(rows, path, text, k, "history"):
+            key = row.get("entry_id", row["id"])
+            if key not in seen:
+                seen.add(key)
+                out.append(row)
+    return out
 
 
 def push_scoped(rows: list[dict[str, Any]], paths: list[str], text: str, k: int = PUSH_SCOPED_K) -> list[dict[str, Any]]:
@@ -949,7 +1148,10 @@ def answer(rows: list[dict[str, Any]], request: dict[str, Any]) -> dict[str, Any
     """The memory service's answer to the push hook (git_memory.Memory.handle, and the dry run): bench_top, the task's best
     whole-project entries; bench_for, the selection for the paths just touched."""
     if request.get("op") == "bench_top":
-        found = top_project_wide(rows, str(request.get("text") or ""), int(request.get("k") or PUSH_TOP_K))
+        found = top_project_wide(rows, str(request.get("text") or ""), int(request.get("k") or PUSH_TOP_K), request.get("kind"))
+    elif request.get("rules"):  # push-rules: every rule for the paths, and their best history
+        found = push_rules_scoped(rows, list(request.get("paths") or []), str(request.get("text") or ""),
+                                  int(request.get("k") or PUSH_SCOPED_K))
     else:
         found = push_scoped(rows, list(request.get("paths") or []), str(request.get("text") or ""), int(request.get("k") or PUSH_SCOPED_K))
     return {"entries": [{"id": r.get("entry_id", r["id"]), "text": r["text"]} for r in found]}
@@ -1094,7 +1296,7 @@ def context_views(setup: str, rounds: list[dict[str, Any]], windows: dict | None
         if not clustered or t - clustered[-1] > 5:
             clustered.append(t)
     timed = len(clustered) >= sum(counts.values())
-    needs = (setup == "push" and deliveries is None) or (bool(files) and loads is None)
+    needs = (setup in ("push", "pushrules") and deliveries is None) or (bool(files) and loads is None)
 
     def between(a: float, b: float) -> bool:
         return any(a < t < b for t in clustered)
@@ -1234,23 +1436,30 @@ def _tokens(chars: float) -> int:
 AT_START = {"none": "nothing; auto memory off", "flat": "CLAUDE.md with all {n} entries",
             "ccbest": "CLAUDE.md with the {w} whole-project entries; each rule file loads when Claude opens a matching file",
             "search": "CLAUDE.md with one pointer line", "push": "nothing; the hook adds entries with each task's message",
-            "ceiling": "nothing; the restated entries come with each task's message"}
+            "ceiling": "nothing; the restated entries come with each task's message",
+            "pushrules": "CLAUDE.md with the {r} whole-project rules; the hook adds history with each task's message"}
 
 
-def simulate_push(entries: list[dict[str, Any]], message: str, paths: list[str]) -> dict[str, Any]:
+def simulate_push(entries: list[dict[str, Any]], message: str, paths: list[str], rules: bool = False) -> dict[str, Any]:
     """One task of the push setup, run through the real hook with the service's own answers: the task's message, a Read of each
     path in turn, then a compaction. Returns each printed output's length, the characters given before the compaction, the entry
-    ids delivered, and how many entries the cap dropped."""
+    ids delivered, and how many entries the cap dropped. ``rules``: the push-rules setup (its hook's rules mode), with further tool
+    calls that touch no file until nothing is owed (at most 20)."""
     import tempfile
     with tempfile.TemporaryDirectory(prefix="bench-push-") as folder:
         memory = Path(folder)
 
         def asker(_, request, timeout=30):
             return answer(entries, request)
-        outputs = [push_hook.run("prompt", {"session_id": "dry", "prompt": message}, memory, asker)]
+        outputs = [push_hook.run("prompt", {"session_id": "dry", "prompt": message}, memory, asker, rules=rules)]
         outputs += [push_hook.run("post", {"session_id": "dry", "tool_name": "Read", "tool_input": {"file_path": f"/app/{path}"}}, memory,
-                                  asker) for path in paths]
-        compact = push_hook.run("compact", {"session_id": "dry", "source": "compact"}, memory, asker)
+                                  asker, rules=rules) for path in paths]
+        for _ in range(20 if rules else 0):
+            outputs.append(push_hook.run("post", {"session_id": "dry", "tool_name": "Bash", "tool_input": {"command": "true"}}, memory,
+                                         asker, rules=True))
+            if not outputs[-1]:
+                break
+        compact = push_hook.run("compact", {"session_id": "dry", "source": "compact"}, memory, asker, rules=rules)
         log = _jsonl(memory / "deliveries.jsonl") or []
     errors = [d["error"] for d in log if "error" in d]
     if errors:
@@ -1259,7 +1468,7 @@ def simulate_push(entries: list[dict[str, Any]], message: str, paths: list[str])
     return {"top": next(d for d in log if d["mode"] == "prompt")["entry_ids"], "delivered": {i for d in given for i in d["entry_ids"]},
             "scoped": [i for d in given if d["mode"] == "post" for i in d["entry_ids"]], "chars": sum(d["chars"] for d in given),
             "top_chars": given[0]["chars"], "largest": max(len(o) for o in [*outputs, compact]), "compact": len(compact),
-            "dropped": sum(d.get("dropped", 0) for d in log)}
+            "dropped": sum(d.get("dropped", 0) for d in log), "owed": max((d.get("owed", 0) for d in given), default=0)}
 
 
 def _diff_paths(folder: Path, name: str) -> list[str]:
@@ -1284,15 +1493,15 @@ def dry_run(bench_root: Path, task_folders: list[Path], *, claude_binary: Path, 
     added: dict[tuple[str, int], int] = {}
     largest: dict[tuple[str, int], int | None] = {}
     files_at: dict[tuple[str, int], int] = {}
-    recall: dict[int, tuple[int, int, int]] = {}
+    recall: dict[tuple[str, int], tuple[int, int, int]] = {}
     flags: list[str] = []
     sections: list[str] = []
     for size in sizes:
         bench = load_bench(bench_root / f"size-{size}")
         entries = bench["entries"]
         wide = sum(1 for e in entries if not e["scope"])
-        hits = hits_fix = wanted = 0
         for setup in SETUPS:
+            hits = hits_fix = wanted = 0
             files = setup_files(setup, entries)
             first = len(files.get("CLAUDE.md", ""))
             start[(setup, size)] = _tokens(first)
@@ -1301,13 +1510,15 @@ def dry_run(bench_root: Path, task_folders: list[Path], *, claude_binary: Path, 
                                  claude_binary=claude_binary, sessions=(1,), ruleset="bench", memory=bench["folder"], code=code, window=window)
             sessions = sum(r.new_session for r in plan.rounds)
             lines = [f"== size {size}, setup {setup} ==",
-                     f"at session start: {first} chars, {_tokens(first)} tokens ({AT_START[setup].format(n=len(entries), w=wide)})",
+                     f"at session start: {first} chars, {_tokens(first)} tokens ({AT_START[setup].format(n=len(entries), w=wide, r=len(_wide_rules(entries)))})",
                      f"plan: {len(plan.rounds)} rounds, {'one session' if sessions == 1 else f'{sessions} sessions'}, window {plan.window}, "
                      f"model {plan.model}, effort unset, auto memory {'off' if setup == 'none' else 'on'}"]
             rules = {k: v for k, v in files.items() if k.startswith(".claude/rules/")}
             scopes = {rule_file(e["scope"]): e["scope"] for e in entries if e["scope"]}
             if setup == "flat":
                 files_at[("flat CLAUDE.md", size)] = first
+            if setup == "pushrules":
+                files_at[("pushrules CLAUDE.md", size)] = first
             if setup == "ccbest":
                 files_at[("ccbest CLAUDE.md", size)] = first
                 files_at[("ccbest largest rule file", size)] = max(map(len, rules.values()), default=0)
@@ -1326,20 +1537,25 @@ def dry_run(bench_root: Path, task_folders: list[Path], *, claude_binary: Path, 
                     per_task.append(len(head))
                     lines.append(f"{label}: ceiling restates {len(chosen)} ({', '.join(e['id'] for e in chosen)}), {len(head)} chars, "
                                  f"{_tokens(len(head))} tokens" + (f"; {len(dropped)} left out by the cap" if dropped else ""))
-                elif setup == "push":
+                elif setup in ("push", "pushrules"):
                     if round_.prompt != task.instruction:
                         raise AssertionError(f"the runner's message for {task.id} is not the task's own text")
-                    got = simulate_push(entries, round_.prompt, paths)
-                    fix_only = simulate_push(entries, round_.prompt, fixes[task.id])
+                    got = simulate_push(entries, round_.prompt, paths, rules=setup == "pushrules")
+                    fix_only = simulate_push(entries, round_.prompt, fixes[task.id], rules=setup == "pushrules")
+                    if setup == "pushrules":  # the project-wide rules are in CLAUDE.md from the start
+                        in_md = {e["id"] for e in _wide_rules(entries)}
+                        got["delivered"] |= in_md
+                        fix_only["delivered"] |= in_md
                     want = {e["id"] for e in ceiling_for(row, entries)[0]}
                     hits, hits_fix, wanted = hits + len(want & got["delivered"]), hits_fix + len(want & fix_only["delivered"]), wanted + len(want)
                     per_task.append(got["chars"])
                     largest[(setup, size)] = max(largest[(setup, size)] or 0, got["largest"])
-                    lines.append(f"{label}: push adds {len(got['top'])} at task start ({', '.join(i for i in got['top'] if not i.startswith('Z')) or 'no scored'}), "
+                    lines.append(f"{label}: {setup} adds {len(got['top'])} at task start ({', '.join(i for i in got['top'] if not i.startswith('Z')) or 'no scored'}), "
                                  f"{got['top_chars']} chars; reading the {len(paths)} files the fix and its tests change brings "
                                  f"{len(got['scoped'])} scoped entries; {got['chars']} chars, {_tokens(got['chars'])} tokens in all; largest "
                                  f"output {got['largest']} chars (after a compaction {got['compact']})"
                                  + (f"; the cap dropped {got['dropped']}" if got["dropped"] else "")
+                                 + (f"; at most {got['owed']} owed to later tool calls" if got["owed"] else "")
                                  + f"; ceiling entries given {len(want & got['delivered'])} of {len(want)}")
                 elif setup == "ccbest":
                     loaded = [k for k in rules if any(glob_match(g, p) for g in scopes[k].split("|") for p in paths)]
@@ -1351,7 +1567,7 @@ def dry_run(bench_root: Path, task_folders: list[Path], *, claude_binary: Path, 
                 lines.append("per task: nothing added by the setup; each message is the task's text only")
             added[(setup, size)] = _tokens(sum(per_task) / len(per_task)) if per_task else 0
             sections.append("\n".join(lines))
-        recall[size] = (hits, hits_fix, wanted)
+            recall[(setup, size)] = (hits, hits_fix, wanted)
     for (name, size), chars in sorted(files_at.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         if chars > RULE_FILE_WARN:
             flags.append(f"{name} at size {size}: {chars} chars, OVER the {RULE_FILE_WARN} warning")
@@ -1366,23 +1582,25 @@ def dry_run(bench_root: Path, task_folders: list[Path], *, claude_binary: Path, 
             "loads before the first message; Claude Code's own system prompt and tools, and auto memory, are not counted. Per task, "
             "ccbest and push are measured as if Claude reads every file the reference fix and its tests change, each task on its own "
             "(right after a compaction).",
-            "", "Tokens at session start (setup x size)", f"{'setup':<8}" + cols]
-    head += [f"{setup:<8}" + "".join(f"{start[(setup, n)]:>8}" for n in sizes) for setup in SETUPS]
+            "", "Tokens at session start (setup x size)", f"{'setup':<10}" + cols]
+    head += [f"{setup:<10}" + "".join(f"{start[(setup, n)]:>8}" for n in sizes) for setup in SETUPS]
     head += ["", "Mean tokens a setup adds per task (ccbest: the rule files those files load; push: its task-start entries and the "
-             f"top {PUSH_SCOPED_K} scoped entries per file; ceiling: its restated entries)", f"{'setup':<8}" + cols]
-    head += [f"{setup:<8}" + "".join(f"{added[(setup, n)]:>8}" for n in sizes) for setup in ("ccbest", "push", "ceiling")]
-    head += ["", "Push's recall of the ceiling's entries (scored entries with a chance in the task that push put in front of Claude)"]
-    for size in sizes:
-        hit, hit_fix, want = recall[size]
-        head.append(f"size {size}: push gave {hit} of the {want} ceiling entries ({round(100 * hit / max(1, want))}%) with the fix and "
-                    f"test files touched; {hit_fix} ({round(100 * hit_fix / max(1, want))}%) with the fix files only")
+             f"top {PUSH_SCOPED_K} scoped entries per file; ceiling: its restated entries)", f"{'setup':<10}" + cols]
+    head += [f"{setup:<10}" + "".join(f"{added[(setup, n)]:>8}" for n in sizes) for setup in ("ccbest", "push", "pushrules", "ceiling")]
+    head += ["", "Recall of the ceiling's entries (scored entries with a chance in the task that the setup put in front of Claude; "
+             "push-rules counts its CLAUDE.md too)"]
+    for setup in ("push", "pushrules"):
+        for size in sizes:
+            hit, hit_fix, want = recall[(setup, size)]
+            head.append(f"size {size}: {setup} gave {hit} of the {want} ceiling entries ({round(100 * hit / max(1, want))}%) with the fix "
+                        f"and test files touched; {hit_fix} ({round(100 * hit_fix / max(1, want))}%) with the fix files only")
     head += ["", f"Largest single hook output (characters of the printed output; Claude Code's cap is 10000, ours {HOOK_OUTPUT_MAX})",
-             f"{'setup':<8}" + cols]
-    head += [f"{setup:<8}" + "".join(f"{'-' if largest[(setup, n)] is None else largest[(setup, n)]:>8}" for n in sizes) for setup in SETUPS]
+             f"{'setup':<10}" + cols]
+    head += [f"{setup:<10}" + "".join(f"{'-' if largest[(setup, n)] is None else largest[(setup, n)]:>8}" for n in sizes) for setup in SETUPS]
     head += ["", f"Largest file Claude Code loads (characters; it warns at {RULE_FILE_WARN} per file loaded on demand)",
              f"{'file':<26}" + cols]
     head += [f"{name:<26}" + "".join(f"{files_at[(name, n)]:>8}" for n in sizes) for name in ("flat CLAUDE.md", "ccbest CLAUDE.md",
-                                                                                                   "ccbest largest rule file")]
+                                                                                                   "ccbest largest rule file", "pushrules CLAUDE.md")]
     head += ["", "Flags:" + (" none" if not flags else ""), *flags]
     return "\n".join(head) + "\n\n" + "\n\n".join(sections) + "\n"
 
@@ -1403,6 +1621,12 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument("--extra-tasks", type=Path, help="chances for tasks the candidates' builder did not cover")
     build.add_argument("--out", type=Path, required=True)
     build.add_argument("--store", action="store_true", help="also build each size's git store (GitPython)")
+    build.add_argument("--labels", type=Path, help="the rule build: rule-labels.json (the two labellers' rule and conflict per line)")
+    build.add_argument("--rule-share", type=float, help="the rule build: the share of rules in the filler of every size")
+    cands = sub.add_parser("rule-candidates", help="the guide lines and instructing review comments the labellers read")
+    cands.add_argument("--candidates", type=Path, required=True)
+    cands.add_argument("--raw", type=Path, required=True)
+    cands.add_argument("--out", type=Path, required=True)
     store = sub.add_parser("store", help="build the git store of every size in a built bench folder (on the machine)")
     store.add_argument("--bench", type=Path, required=True)
     dry = sub.add_parser("dry-run", help="print-only: what each size and setup would load and deliver")
@@ -1423,10 +1647,18 @@ def main(argv: list[str] | None = None) -> int:
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out.parent / "swepro-rows.json").write_text(json.dumps(rows, indent=1) + "\n")
         print(json.dumps({"tasks": len(write_task_folders(rows, order, args.out)), "out": str(args.out)}))
+    elif args.command == "rule-candidates":
+        rows = rule_candidates(json.loads(args.candidates.read_text()), args.raw)
+        args.out.write_text(json.dumps(rows, indent=1) + "\n")
+        print(json.dumps({"candidates": len(rows), "sources": dict(Counter(r["source"] for r in rows))}))
     elif args.command == "build":
+        if (args.labels is None) != (args.rule_share is None):
+            parser.error("the rule build needs both --labels and --rule-share")
+        labels = json.loads(args.labels.read_text())["labels"] if args.labels else None
         built = build_entries(json.loads(args.candidates.read_text()), args.raw, json.loads(args.task_order.read_text()),
                               json.loads(args.extra_tasks.read_text()) if args.extra_tasks else {},
-                              tree=json.loads(args.trees.read_text())["paths"])
+                              tree=json.loads(args.trees.read_text())["paths"], labels=labels, rule_share=args.rule_share,
+                              rule_sources=labels is not None)
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out / "filler-screen.json").write_text(json.dumps({**built["screen"], "filler": built["filler"],
                                                                  "scope_counts": built["scope_counts"]}, indent=1) + "\n")
