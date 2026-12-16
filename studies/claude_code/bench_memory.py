@@ -1798,6 +1798,7 @@ def main(argv: list[str] | None = None) -> int:
     dry.add_argument("--claude-binary", type=Path, default=Path("claude-not-called"))
     dry.add_argument("--code", type=Path, default=Path(__file__).resolve().parents[2])
     dry.add_argument("--out", type=Path)
+    dry.add_argument("--repo", default="ansible", help="the task folders' repository part (ansible, internetarchive), as swe_series --repo")
     score = sub.add_parser("score", help="score finished sessions offline")
     score.add_argument("--run", type=Path, action="append", required=True)
     score.add_argument("--checks", type=Path, required=True)
@@ -1836,7 +1837,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"size": folder.name, "commits": len(index)}))
     elif args.command == "dry-run":
         from studies.claude_code import swe_series as s
-        folders = s.ordered_tasks(args.tasks_root, "ansible", json.loads(args.task_order.read_text()), ("40ade1f8",))
+        folders = s.ordered_tasks(args.tasks_root, args.repo, json.loads(args.task_order.read_text()), ("40ade1f8",))
         text = dry_run(args.bench, folders, claude_binary=args.claude_binary, code=args.code)
         if args.out:
             args.out.write_text(text)
