@@ -1254,3 +1254,135 @@ def test_screen_drops_filler_that_sends_tests_to_a_collections_folders_or_waives
     assert [i for i, _ in b.screen_hits("x.yaml: No changelog needed for unit test changes.", ["F01"])] == ["F01"]
     assert b.screen_hits("Unit tests should also verify when a function raises or handles exceptions.", ["V01", "F01"]) == []
     assert b.screen_hits("test/units/module_utils: fixed a flaky test.", ["V01"]) == []
+
+
+MD = """# Frontend guide
+
+Always run `npm run lint` before you push a change. This page explains more.
+
+```js
+// Do not import jQuery here, it is a global
+import $ from 'jquery';
+```
+
+- Never import [jQuery](https://jquery.com) in a component; it is a global.
+- Short.
+1. Keep each template's macros at the top of the file.
+
+| Rule | Why |
+|---|---|
+| You must not read tables | x |
+
+> **Note:** Use the `_()` helper for every user-facing string.
+
+See the testing page, where you should start.
+"""
+
+
+def test_markdown_rule_sentences_skip_code_fences_tables_and_headings_and_keep_link_text():
+    assert b.md_rule_sentences(MD) == ["Always run npm run lint before you push a change.",
+                                       "Never import jQuery in a component; it is a global.",
+                                       "Keep each template's macros at the top of the file.",
+                                       "Use the _ helper for every user-facing string."]  # _plain drops empty parentheses
+
+
+# --- a second project, Open Library (Dec 16): its own history, reviews and guides as filler -------------------------------------
+
+@pytest.mark.parametrize("title, note", [
+    ("Fix partner batch import putting page number in pagination field (#6789)",
+     "Fixed partner batch import putting page number in pagination field."),
+    ("Fixes #1234: allow work merge if 200+ edition work is present", "Allowed work merge if 200+ edition work is present."),
+    ("feat(search): add last_modified, seed_count fields to solr for lists", "Added last_modified, seed_count fields to solr for lists."),
+    ("Bump @babel/core from 7.14.3 to 7.14.8", None),
+    ('Revert "Upgrade autocomplete library"', None),
+    ("Fix the search facets", None),  # too short to stand as a note
+])
+def test_a_pull_request_title_becomes_a_history_note(title, note):
+    assert b.clean_pr_title(title) == note
+
+
+@pytest.fixture
+def raw_ol(tmp_path):
+    folder = tmp_path / "ol-raw"
+    (folder / "guides").mkdir(parents=True)
+    prs = {"2023": [
+        {"number": 1, "title": "Fix partner batch import putting page number in pagination field", "author": {"login": "a", "__typename": "User"},
+         "files": {"totalCount": 2, "nodes": [{"path": "scripts/partner_batch_imports.py"}, {"path": "scripts/tests/test_partner_batch_imports.py"}]}},
+        {"number": 2, "title": "Remove some dead legacy CSS from the book page templates", "author": {"login": "b", "__typename": "User"},
+         "files": {"totalCount": 1, "nodes": [{"path": "static/css/legacy.less"}]}},
+        {"number": 3, "title": "Bump datatables.net-dt from 1.10.21 to 1.10.22", "author": {"login": "dependabot", "__typename": "Bot"},
+         "files": {"totalCount": 2, "nodes": [{"path": "package.json"}, {"path": "package-lock.json"}]}},
+        {"number": 4, "title": "Expand patron exports to include reading log ratings", "author": {"login": "c", "__typename": "User"},
+         "files": {"totalCount": 40, "nodes": [{"path": "openlibrary/plugins/upstream/account.py"}]}}]}
+    (folder / "prs.json").write_text(json.dumps(prs))
+    threads = {"internetarchive/openlibrary": {"2022": [{"number": 9, "reviewThreads": {"nodes": [
+        {"path": "openlibrary/plugins/worksearch/code.py", "comments": {"nodes": [
+            {"body": "please read the config at call time, not at import", "author": {"login": "m", "__typename": "User"}}]}},
+        {"path": "openlibrary/core/models.py", "comments": {"nodes": [
+            {"body": "Consider caching this lookup since it runs on every request", "author": {"login": "gemini-code-assist", "__typename": "Bot"}}]}}]}}]}}
+    (folder / "threads.json").write_text(json.dumps(threads))
+    (folder / "ol_reviews_more.json").write_text(json.dumps({}))
+    (folder / "guides" / "wiki_developers_frontend_frontend-guide.md").write_text(
+        "# Frontend\n\nNever import jQuery in a component, because it is a global.\n\nThe page is long.\n")
+    return folder
+
+
+OL_TREE = ["scripts/partner_batch_imports.py", "scripts/tests/test_partner_batch_imports.py", "static/css/legacy.less",
+           "openlibrary/plugins/worksearch/code.py", "openlibrary/core/models.py", "openlibrary/plugins/upstream/account.py"]
+
+
+def test_open_library_filler_is_its_pull_request_history_human_reviews_and_guide_rules(raw_ol):
+    pool = b.raw_filler(raw_ol, project="openlibrary")
+    by = {item["text"]: item for item in pool}
+    assert set(by) == {"Fixed partner batch import putting page number in pagination field.",
+                       "Removed some dead legacy CSS from the book page templates.",
+                       "Expanded patron exports to include reading log ratings.",
+                       "code.py: read the config at call time, not at import.",
+                       "Never import jQuery in a component, because it is a global."}  # no bot's pull request or review
+    assert {i["origin"]["source"] for i in pool} == {"pr", "review", "guide"}
+    index = b.tree_index(OL_TREE)
+    scopes = {t: b.filler_scope(i, index, project="openlibrary") for t, i in by.items()}
+    assert scopes["Fixed partner batch import putting page number in pagination field."] == "scripts/**"
+    assert scopes["Removed some dead legacy CSS from the book page templates."] == "static/css/**"
+    assert scopes["Expanded patron exports to include reading log ratings."] == ""  # 40 files: the whole project
+    assert scopes["code.py: read the config at call time, not at import."] == "openlibrary/plugins/worksearch/code.py"
+    assert scopes["Never import jQuery in a component, because it is a global."] == ""
+
+
+def test_open_library_history_is_history_and_every_line_a_labeller_tied_to_a_scored_entry_is_left_out(raw_ol):
+    pool = [{**i, "scope": ""} for i in b.raw_filler(raw_ol, project="openlibrary")]
+    labels = {"Never import jQuery in a component, because it is a global.": {"rule": True, "conflict": None},
+              "code.py: read the config at call time, not at import.": {"rule": True, "conflict": "C01"},
+              "Removed some dead legacy CSS from the book page templates.": {"rule": False, "conflict": "S02"}}
+    kept, dropped = b.assign_kinds(pool, labels)
+    kinds = {i["text"]: i["origin"]["kind"] for i in kept}
+    assert kinds == {"Fixed partner batch import putting page number in pagination field.": "history",
+                     "Expanded patron exports to include reading log ratings.": "history",
+                     "Never import jQuery in a component, because it is a global.": "rule"}
+    assert {d["entry"] for d in dropped} == {"C01", "S02"}
+
+
+def test_open_library_lists_every_line_for_the_labellers_history_too_since_it_has_no_keyword_screen(raw_ol):
+    cands = {"meta": {"tasks": []}, "candidates": [
+        {"id": "C01", "text": "Read config values at call time, never at import time.", "scope": "project", "globs": ["openlibrary/*"],
+         "kept": True}]}
+    rows = b.rule_candidates(cands, raw_ol, project="openlibrary")
+    assert len(rows) == 4 and not any("call time" in r["text"] for r in rows)  # the review restating C01 is left out by the screen
+    assert {r["kind"] for r in rows if r["source"] == "pr"} == {"history"} and len([r for r in rows if r["source"] == "pr"]) == 3
+    assert {r["kind"] for r in rows if r["source"] != "pr"} == {"rule?"}
+
+
+def test_the_open_library_build_uses_its_own_filler_and_scopes(raw_ol):
+    cands = {"meta": {"tasks": [{"idx": 0, "id": "T0", "version": "2023-05-01"}]}, "candidates": [
+        {"id": "C01", "text": "Read config values at call time, never at import time.", "scope": "project", "globs": ["openlibrary/*"],
+         "kept": True, "valid_tasks": [0], "trigger_tasks": [0]},
+        {"id": "C02", "text": "Templates wrap every user-facing string in the translation helper.", "scope": "templates",
+         "globs": ["openlibrary/templates/*"], "kept": True, "valid_tasks": [0], "trigger_tasks": []}]}
+    labels = {"Never import jQuery in a component, because it is a global.": {"rule": True, "conflict": None},
+              "code.py: read the config at call time, not at import.": {"rule": True, "conflict": "C01"}}
+    built = b.build_entries(cands, raw_ol, ["T0"], {}, tree=OL_TREE, sizes=(3, 5), labels=labels, rule_share=0.34,
+                            rule_sources=True, project="openlibrary")
+    filler = [e for e in built["sizes"][5] if not e["scored"]]
+    assert len(filler) == 3 and sum(e["origin"]["kind"] == "rule" for e in filler) == 1
+    assert not any("config at call time" in e["text"] for e in filler)
+    assert {e["scope"] for e in filler if e["origin"]["source"] == "pr"} <= {"scripts/**", "static/css/**", ""}

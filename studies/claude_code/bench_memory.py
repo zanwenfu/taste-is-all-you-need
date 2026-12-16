@@ -269,11 +269,12 @@ def _first(text: str) -> str:
     return out
 
 
-def _past(text: str, capital: bool) -> str:
+def _past(text: str, capital: bool, verbs: dict[str, str] | None = None) -> str:
+    verbs = VERB_PAST if verbs is None else verbs
     word, _, tail = text.partition(" ")
     low = word.lower()
-    if low in VERB_PAST:
-        word = VERB_PAST[low].capitalize() if capital else VERB_PAST[low]
+    if low in verbs:
+        word = verbs[low].capitalize() if capital else verbs[low]
     elif not capital and word[:1].isupper() and word[1:].islower() and word.rstrip(",.:") not in PROPER:
         word = word.lower()
     elif capital and word[:1].islower():
@@ -389,19 +390,62 @@ def _rst_paragraphs(rst: str) -> list[str]:
     return out
 
 
-def rst_rule_sentences(rst: str) -> list[str]:
-    """The sentences of a guide page that instruct (a modal such as must or should, or an imperative opening), cleaned to one short
-    sentence; sentences that point elsewhere (This, See, the following) are left out because they cannot stand alone."""
+def _md_paragraphs(md: str) -> list[str]:
+    """A Markdown page's running text, one string per paragraph, list item or quote; code fences, tables, headings and HTML
+    are left out, and a link keeps only its text."""
+    md = re.sub(r"<!--.*?-->", "", md, flags=re.S)
     out: list[str] = []
-    for paragraph in _rst_paragraphs(rst):
+    buf: list[str] = []
+    fence = False
+
+    def flush() -> None:
+        if buf:
+            out.append(" ".join(buf))
+            buf.clear()
+
+    for line in md.split("\n"):
+        bare = line.strip()
+        if bare.startswith(("```", "~~~")):
+            flush()
+            fence = not fence
+            continue
+        if fence:
+            continue
+        if not bare or bare.startswith(("#", "|", "<")) or re.match(r"^[-=*_]{3,}$", bare):
+            flush()
+            continue
+        bare = re.sub(r"^>\s*", "", bare)
+        if re.match(r"^(?:[*+-]|\d+[.)])\s", bare):
+            flush()
+            bare = re.sub(r"^(?:[*+-]|\d+[.)])\s+", "", bare)
+        bare = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", bare)  # [text](link) -> text
+        buf.append(bare)
+    flush()
+    return out
+
+
+def _rule_sentences(paragraphs: list[str]) -> list[str]:
+    out: list[str] = []
+    for paragraph in paragraphs:
         for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z(])", _plain(paragraph)):
-            sentence = sentence.strip()
+            sentence = re.sub(r"^(?:Note|Tip|Important|Warning|Caution|Hint):\s*", "", sentence.strip())
             if not sentence or _POINTER.search(sentence) or not (_INSTRUCTS.search(sentence) or _IMPERATIVE.match(sentence)):
                 continue
             text = _finish(sentence[:1].upper() + sentence[1:])
             if text and ":ref:" not in text and text.count('"') % 2 == 0 and text not in out:
                 out.append(text)
     return out
+
+
+def rst_rule_sentences(rst: str) -> list[str]:
+    """The sentences of a guide page that instruct (a modal such as must or should, or an imperative opening), cleaned to one short
+    sentence; sentences that point elsewhere (This, See, the following) are left out because they cannot stand alone."""
+    return _rule_sentences(_rst_paragraphs(rst))
+
+
+def md_rule_sentences(md: str) -> list[str]:
+    """The sentences of a Markdown guide page that instruct, as rst_rule_sentences does for reStructuredText."""
+    return _rule_sentences(_md_paragraphs(md))
 
 
 # --- filler: the scope its own words point to --------------------------------------------------------------------------------
@@ -551,10 +595,38 @@ def _component_scope(comp: str, tree: Tree) -> str | None:
     return _concept(comp, tree)
 
 
-def filler_scope(item: dict[str, Any], tree: Tree) -> str:
+def _ol_filler_scope(item: dict[str, Any], tree: Tree) -> str:
+    """Open Library: a review comment's file, else its folder; a pull request's deepest folder that holds every file it changed
+    (at most 30 files; not the top openlibrary/ folder alone); a guide line the whole project."""
+    origin = item["origin"]
+    if origin["source"] == "review":
+        path = str(origin.get("path") or "")
+        if path in tree.files:
+            return path
+        folder = path.rsplit("/", 1)[0] if "/" in path else ""
+        return f"{folder}/**" if folder in tree.folders else ""
+    if origin["source"] == "pr":
+        paths = [str(p) for p in origin.get("paths") or []]
+        if not paths or (origin.get("files") or len(paths)) > 30:
+            return ""
+        parts = [p.split("/")[:-1] for p in paths]
+        common = []
+        for level in zip(*parts):
+            if len(set(level)) != 1:
+                break
+            common.append(level[0])
+        folder = "/".join(common)
+        return f"{folder}/**" if folder and folder != "openlibrary" and folder in tree.folders else ""
+    return ""
+
+
+def filler_scope(item: dict[str, Any], tree: Tree, project: str = "ansible") -> str:
     """The scope a filler entry's own words point to, mapped to files and folders at the base commits; "" (the whole project) when
     nothing fits. A review comment: its file, else its file's folder. A changelog item: its component (a module, a plugin, a command,
-    or a part of the code); else what its text names (a module, a plugin, a part of the code, a path). A guide line: what it names."""
+    or a part of the code); else what its text names (a module, a plugin, a part of the code, a path). A guide line: what it names.
+    ``project`` "openlibrary": _ol_filler_scope."""
+    if project == "openlibrary":
+        return _ol_filler_scope(item, tree)
     origin = item["origin"]
     if origin["source"] == "review":
         path = str(origin.get("path") or "")
@@ -590,10 +662,91 @@ def filler_scope(item: dict[str, Any], tree: Tree) -> str:
     return ""
 
 
-def raw_filler(raw_dir: Path, rule_sources: bool = False) -> list[dict[str, Any]]:
+HISTORY_SOURCES = ("changelog", "pr")  # sources whose every line is history
+_BOT_LOGIN = re.compile(r"bot\b|bot\]|-bot|dependabot|pre-commit|copilot|coderabbit|gemini|sourcery|codecov|deepsource|github-actions", re.I)
+_BOT_TITLE = re.compile(r"^(?:bump\b|build\(deps|chore\(deps|\[pre-commit|pre-commit|merge\b|revert\b|\[?wip\]?\b|update dependenc|deploy\b)",
+                        re.I)
+EDIT_PR = "markup and issue numbers removed; a leading tag removed; first sentence kept; a leading verb put in the past tense"
+# more verbs that open pull request titles (Open Library only, so the Ansible changelog's edits stay as they were)
+PR_VERB_PAST = {**VERB_PAST, **{v: v + ("d" if v.endswith("e") else "ed") for v in (
+    "expand", "refactor", "migrate", "convert", "clean", "use", "reduce", "create", "delete", "display", "redirect", "limit",
+    "upgrade", "increase", "decrease", "extend", "store", "fetch", "load", "render", "return", "log", "add", "include", "exclude",
+    "enhance", "standardize", "optimize", "modernize", "validate", "cache", "consolidate", "separate", "rework", "revamp",
+    "restyle", "normalize", "sanitize", "escape", "require", "test", "mark", "label", "pin", "unpin", "lazy-load", "preload")},
+                "simplify": "simplified", "set": "set", "split": "split", "hide": "hid", "rewrite": "rewrote", "speed": "sped",
+                "build": "built", "make": "made", "run": "ran", "fixes": "fixed", "adds": "added"}
+PR_VERB_PAST["pin"], PR_VERB_PAST["unpin"] = "pinned", "unpinned"
+
+
+def clean_pr_title(title: str) -> str | None:
+    """A merged pull request's title as a history note: "Fix X (#12)" becomes "Fixed X."; None for dependency bumps, reverts,
+    merges and work in progress, and when too short or long."""
+    text = _plain(title)
+    text = re.sub(r"\s*\(?#\d+\)?\s*$", "", text)
+    text = re.sub(r"^(?:(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|refs?)\s*#\d+\s*[:,-]?\s*)+", "", text, flags=re.I)
+    text = re.sub(r"^#\d+\s*[:,-]?\s*", "", text)
+    text = re.sub(r"^\[[^\]]{1,20}\]\s*", "", text)
+    text = re.sub(r"^[a-z]+(?:\([^)]*\))?!?:\s*", "", text)
+    if not text or _BOT_TITLE.match(text) or _BOT_TITLE.match(_plain(title)):
+        return None
+    return _finish(_past(_first(text), capital=True, verbs=PR_VERB_PAST))
+
+
+def _human(author: dict | None) -> bool:
+    author = author or {}
+    return bool(author.get("login")) and author.get("__typename") != "Bot" and not _BOT_LOGIN.search(author["login"])
+
+
+def _ol_raw_filler(raw_dir: Path) -> list[dict[str, Any]]:
+    """Open Library's filler: the titles of merged pull requests by people (prs.json) as history, the first human comment of
+    review threads (threads.json's Open Library part and ol_reviews_more.json), and the instructing sentences of its wiki and docs
+    pages (guides/*.md)."""
+    pool: list[dict[str, Any]] = []
+    prs = json.loads((raw_dir / "prs.json").read_text()) if (raw_dir / "prs.json").exists() else {}
+    for year, items in sorted(prs.items()):
+        for pr in items or []:
+            if not pr or not _human(pr.get("author")):
+                continue
+            text = clean_pr_title(pr.get("title") or "")
+            if text:
+                files = pr.get("files") or {}
+                pool.append({"text": text, "origin": {"source": "pr", "year": year, "pr": pr.get("number"), "raw": pr.get("title"),
+                                                      "paths": [f["path"] for f in files.get("nodes") or []],
+                                                      "files": files.get("totalCount"), "edit": EDIT_PR}})
+    threads: list[tuple[str, dict]] = []
+    if (raw_dir / "threads.json").exists():
+        years = json.loads((raw_dir / "threads.json").read_text()).get("internetarchive/openlibrary", {})
+        threads += [(year, pr) for year, prs_ in sorted(years.items()) for pr in prs_ or [] if pr]
+    if (raw_dir / "ol_reviews_more.json").exists():
+        years = json.loads((raw_dir / "ol_reviews_more.json").read_text())
+        threads += [(year, pr) for year, prs_ in sorted(years.items()) for pr in prs_ or [] if pr]
+    for year, pr in threads:
+        for thread in (pr.get("reviewThreads") or {}).get("nodes") or []:
+            comments = [c for c in (thread.get("comments") or {}).get("nodes") or [] if _human(c.get("author"))]
+            if not comments:
+                continue
+            text = clean_review(comments[0]["body"], thread["path"])
+            if text:
+                pool.append({"text": text, "origin": {"source": "review", "year": year, "pr": pr.get("number"), "path": thread["path"],
+                                                      "raw": comments[0]["body"], "edit": EDIT_REVIEW}})
+    for path in sorted((raw_dir / "guides").glob("*.md")):
+        for text in md_rule_sentences(path.read_text()):
+            pool.append({"text": text, "origin": {"source": "guide", "file": path.name, "raw": text, "edit": EDIT_GUIDE_SENTENCE}})
+    seen, unique = set(), []
+    for item in pool:
+        if item["text"].lower() not in seen:
+            seen.add(item["text"].lower())
+            unique.append(item)
+    return unique
+
+
+def raw_filler(raw_dir: Path, rule_sources: bool = False, project: str = "ansible") -> list[dict[str, Any]]:
     """Every usable filler entry in the raw material, once each: changelog items (an_cl_stable-*.yaml), the first comment of review
     threads (threads.json and ansible_extra.json), and bullet lines of the guides (docs/ansible_ansible*). With ``rule_sources``
-    also the instructing sentences of whole guide pages (docs-rules/*.rst) and more review threads (ansible_reviews_more.json)."""
+    also the instructing sentences of whole guide pages (docs-rules/*.rst) and more review threads (ansible_reviews_more.json).
+    ``project`` "openlibrary": that project's own raw material instead (_ol_raw_filler)."""
+    if project == "openlibrary":
+        return _ol_raw_filler(Path(raw_dir))
     import yaml
     raw_dir = Path(raw_dir)
     pool: list[dict[str, Any]] = []
@@ -803,15 +956,15 @@ def assign_kinds(pool: list[dict[str, Any]], labels: dict[str, dict] | None) -> 
     kept, dropped = [], []
     for item in pool:
         source = item["origin"]["source"]
-        if source == "changelog":
+        label = (labels or {}).get(item["text"]) or {}
+        if label.get("conflict"):
+            dropped.append({"text": item["text"], "entry": label["conflict"], "why": "label", "match": "labelled", "source": source})
+            continue
+        if source in HISTORY_SOURCES:
             kind = "history"
         elif labels is None:
             kind = "rule" if source == "guide" else "history"
         else:
-            label = labels.get(item["text"]) or {}
-            if label.get("conflict"):
-                dropped.append({"text": item["text"], "entry": label["conflict"], "why": "label", "match": "labelled", "source": source})
-                continue
             if label.get("rule"):
                 kind = "rule"
             elif source == "review":
@@ -824,17 +977,23 @@ def assign_kinds(pool: list[dict[str, Any]], labels: dict[str, dict] | None) -> 
     return kept, dropped
 
 
-def rule_candidates(candidates_doc: dict[str, Any], raw_dir: Path) -> list[dict[str, Any]]:
+def rule_candidates(candidates_doc: dict[str, Any], raw_dir: Path, project: str = "ansible") -> list[dict[str, Any]]:
     """The lines two labellers read for the rule build: every guide line and every review comment that instructs (a modal, please,
-    instead), after the screen; changelog items are history and are not read."""
+    instead), after the screen; Ansible's changelog items are history and are not read (its keyword screen covers them). Open
+    Library has no keyword screen, so every line is read: its pull request titles (kind "history": only a tie to a scored entry is
+    asked) and all its review comments (kind "rule?")."""
     scored = scored_entries(candidates_doc)
     others = [{"id": c["id"], "text": c["text"]} for c in candidates_doc["candidates"] if not c.get("kept")]
-    pool, _ = screen(raw_filler(raw_dir, rule_sources=True), scored, others)
+    pool, _ = screen(raw_filler(raw_dir, rule_sources=True, project=project), scored, others)
     out = []
     for item in pool:
         origin = item["origin"]
-        if origin["source"] == "guide" or (origin["source"] == "review" and _REVIEW_INSTRUCTS.search(str(origin.get("raw") or ""))):
-            out.append({"text": item["text"], "source": origin["source"], "where": origin.get("file") or origin.get("path")})
+        where = origin.get("file") or origin.get("path") or (f"PR {origin.get('pr')}" if origin.get("pr") else "")
+        if project == "openlibrary":
+            out.append({"text": item["text"], "source": origin["source"], "where": where,
+                        "kind": "history" if origin["source"] in HISTORY_SOURCES else "rule?"})
+        elif origin["source"] == "guide" or (origin["source"] == "review" and _REVIEW_INSTRUCTS.search(str(origin.get("raw") or ""))):
+            out.append({"text": item["text"], "source": origin["source"], "where": where})
     return out
 
 
@@ -898,7 +1057,7 @@ def doubtful_markdown(doubtful: list[dict[str, Any]], scored: list[dict[str, Any
 
 def build_entries(candidates_doc: dict[str, Any], raw_dir: Path, order: list[str], extra: dict[str, Any], *, tree: list[str],
                   sizes: tuple[int, ...] = SIZES, seed: str = SEED, labels: dict[str, dict] | None = None,
-                  rule_share: float | None = None, rule_sources: bool = False) -> dict[str, Any]:
+                  rule_share: float | None = None, rule_sources: bool = False, project: str = "ansible") -> dict[str, Any]:
     """Every size's entries (the same scored entries; the first filler of one fixed list), the task table, the screen and the
     scope counts. ``tree``: the repository's files at the base commits, which the filler's scopes are mapped to. The rule build
     (``rule_sources``, ``labels``, ``rule_share``) adds the rule sources, takes each line's kind from the labels and keeps the
@@ -906,7 +1065,7 @@ def build_entries(candidates_doc: dict[str, Any], raw_dir: Path, order: list[str
     index = tree_index(tree)
     scored = scored_entries(candidates_doc)
     others = [{"id": c["id"], "text": c["text"]} for c in candidates_doc["candidates"] if not c.get("kept")]
-    pool = [{**item, "scope": filler_scope(item, index)} for item in raw_filler(raw_dir, rule_sources=rule_sources)]
+    pool = [{**item, "scope": filler_scope(item, index, project)} for item in raw_filler(raw_dir, rule_sources=rule_sources, project=project)]
     pool, report = screen(pool, scored, others)
     pool, left_out = assign_kinds(pool, labels)
     report = {**report, "kept": len(pool), "dropped": report["dropped"] + left_out}
@@ -1623,10 +1782,13 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument("--store", action="store_true", help="also build each size's git store (GitPython)")
     build.add_argument("--labels", type=Path, help="the rule build: rule-labels.json (the two labellers' rule and conflict per line)")
     build.add_argument("--rule-share", type=float, help="the rule build: the share of rules in the filler of every size")
+    build.add_argument("--project", choices=("ansible", "openlibrary"), default="ansible", help="whose raw material and scopes")
+    build.add_argument("--sizes", type=lambda v: tuple(int(x) for x in v.split(",")), default=SIZES, help="e.g. 80,300,1000")
     cands = sub.add_parser("rule-candidates", help="the guide lines and instructing review comments the labellers read")
     cands.add_argument("--candidates", type=Path, required=True)
     cands.add_argument("--raw", type=Path, required=True)
     cands.add_argument("--out", type=Path, required=True)
+    cands.add_argument("--project", choices=("ansible", "openlibrary"), default="ansible")
     store = sub.add_parser("store", help="build the git store of every size in a built bench folder (on the machine)")
     store.add_argument("--bench", type=Path, required=True)
     dry = sub.add_parser("dry-run", help="print-only: what each size and setup would load and deliver")
@@ -1648,7 +1810,7 @@ def main(argv: list[str] | None = None) -> int:
         (args.out.parent / "swepro-rows.json").write_text(json.dumps(rows, indent=1) + "\n")
         print(json.dumps({"tasks": len(write_task_folders(rows, order, args.out)), "out": str(args.out)}))
     elif args.command == "rule-candidates":
-        rows = rule_candidates(json.loads(args.candidates.read_text()), args.raw)
+        rows = rule_candidates(json.loads(args.candidates.read_text()), args.raw, project=args.project)
         args.out.write_text(json.dumps(rows, indent=1) + "\n")
         print(json.dumps({"candidates": len(rows), "sources": dict(Counter(r["source"] for r in rows))}))
     elif args.command == "build":
@@ -1658,7 +1820,7 @@ def main(argv: list[str] | None = None) -> int:
         built = build_entries(json.loads(args.candidates.read_text()), args.raw, json.loads(args.task_order.read_text()),
                               json.loads(args.extra_tasks.read_text()) if args.extra_tasks else {},
                               tree=json.loads(args.trees.read_text())["paths"], labels=labels, rule_share=args.rule_share,
-                              rule_sources=labels is not None)
+                              rule_sources=labels is not None, project=args.project, sizes=args.sizes)
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out / "filler-screen.json").write_text(json.dumps({**built["screen"], "filler": built["filler"],
                                                                  "scope_counts": built["scope_counts"]}, indent=1) + "\n")
